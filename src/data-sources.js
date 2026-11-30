@@ -100,11 +100,19 @@ function findCachedLcuPort(roots = []) {
   }
   return null;
 }
-function findClientCommandLine() {
+function queryProcessCommandLine(name) {
   return new Promise(resolve => {
-    const script = "Get-CimInstance Win32_Process -Filter \"Name='LeagueClient.exe' OR Name='RiotClientServices.exe'\" | Select-Object -ExpandProperty CommandLine";
+    const script = "Get-CimInstance Win32_Process -Filter \"Name='" + name + "'\" | Select-Object -ExpandProperty CommandLine";
     execFile('powershell.exe', ['-NoProfile','-NonInteractive','-Command',script], { windowsHide: true, timeout: 2500 }, (error, stdout) => resolve(error ? null : String(stdout || '').trim() || null));
   });
+}
+// 国服 WeGame 会同时启动 LeagueClient.exe 与 RiotClientServices.exe，两者 --app-port 不同：
+// 前者是 League 客户端 API，后者是 Riot Client（/lol-gameflow 会返回 404）。
+// 必须优先查 LeagueClient.exe，只有它完全查不到时才退回 RiotClientServices。
+async function findClientCommandLine() {
+  const league = await queryProcessCommandLine('LeagueClient.exe');
+  if (league) return league;
+  return queryProcessCommandLine('RiotClientServices.exe');
 }
 // --- Ux 日志发现：国服不写 lockfile、WMI 也拿不到 CommandLine 时，日志里的启动参数是唯一可靠来源 ---
 // 日志可能很大（真实 Ux 日志 900KB+），但启动参数固定在前几行；
@@ -120,10 +128,12 @@ function readHead(file, bytes = 128 * 1024) {
   finally { closeSync(fd); }
 }
 function commandLineScope(source) {
-  const lines = String(source || '').split(/\r?\n/).filter(line => /Command line arguments:/i.test(line));
-  if (lines.length) return lines.join('\n');
-  // 兼容只传入一段参数文本的单测/调用；含有 Cef CommandLine 的日志绝不退化为全篇扫描。
-  return /Cef CommandLine/i.test(source) ? '' : source;
+  const all = String(source || '').split(/\r?\n/);
+  const marked = all.filter(line => /Command line arguments:/i.test(line));
+  if (marked.length) return marked.join('\n');
+  // 兼容没有 "Command line arguments:" 标记的国服日志：只取同时含 --app-port 与
+  // --remoting-auth-token 的行；Cef CommandLine 是调试端口的诱饵行，必须排除。
+  return all.filter(line => !/Cef CommandLine/i.test(line) && /--app-port(?:=|\s)/i.test(line) && /--remoting-auth-token/i.test(line)).join('\n');
 }
 function parseUxLog(text) {
   const source = String(text || '');
@@ -146,9 +156,22 @@ function leagueClientDirFromProcess() {
     });
   });
 }
+// 国服 WeGame / 腾讯游戏 / 国际服 Riot 的常见安装目录。
+// 注意：WeGame 的「英雄联盟（含经典模式）」是常见默认目录名，不能只配「英雄联盟」。
 const DEFAULT_CLIENT_DIRS = [
   'D:/WeGameApps/英雄联盟（含经典模式）/LeagueClient',
   'D:/WeGameApps/英雄联盟/LeagueClient',
+  'C:/WeGameApps/英雄联盟（含经典模式）/LeagueClient',
+  'C:/WeGameApps/英雄联盟/LeagueClient',
+  'E:/WeGameApps/英雄联盟（含经典模式）/LeagueClient',
+  'E:/WeGameApps/英雄联盟/LeagueClient',
+  'C:/Program Files (x86)/腾讯游戏/英雄联盟/LeagueClient',
+  'C:/Program Files/腾讯游戏/英雄联盟/LeagueClient',
+  'D:/Program Files (x86)/腾讯游戏/英雄联盟/LeagueClient',
+  'D:/Program Files/腾讯游戏/英雄联盟/LeagueClient',
+  'C:/腾讯游戏/英雄联盟/LeagueClient',
+  'D:/腾讯游戏/英雄联盟/LeagueClient',
+  'E:/腾讯游戏/英雄联盟/LeagueClient',
   'C:/Riot Games/League of Legends/LeagueClient',
   'D:/Riot Games/League of Legends/LeagueClient',
   'E:/Riot Games/League of Legends/LeagueClient'
@@ -157,6 +180,36 @@ let cachedClientDirs = null;
 let resolvingClientDirs = null;
 function isDirectory(dir) { try { return fs.statSync(dir).isDirectory(); } catch { return false; } }
 // 已知安装路径优先，命中就不必去问 PowerShell（进程查询要 1~2 秒）。
+// 已知路径全部不存在、进程也拿不到 Path（客户端以管理员启动时 WMI 可能不返回 Path）时的兜底：
+// 浅扫盘符根目录，只认与英雄联盟/WeGame/腾讯游戏/Riot 相关的目录，避免全盘遍历。
+function findClientDirsOnDrives(drives = ["C:", "D:", "E:", "F:", "G:"]) {
+  const found = [];
+  const nested = ["", "/LeagueClient", "/英雄联盟/LeagueClient", "/英雄联盟（含经典模式）/LeagueClient"];
+  for (const drive of drives) {
+    const root = drive + "/";
+    let entries = [];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const name = entry.name.toLowerCase();
+      const bases = [];
+      if (/program files/i.test(entry.name)) {
+        let children = [];
+        try { children = fs.readdirSync(root + entry.name, { withFileTypes: true }); } catch { continue; }
+        for (const child of children) {
+          if (!child.isDirectory()) continue;
+          if (/腾讯游戏|wegame|英雄联盟|league|riot/i.test(child.name)) bases.push(root + entry.name + "/" + child.name);
+        }
+      } else if (/wegame|腾讯游戏|英雄联盟|league of legends|riot games/i.test(entry.name)) {
+        bases.push(root + entry.name);
+      }
+      for (const base of bases) {
+        for (const sub of nested) if (isDirectory(base + sub)) found.push(base + sub);
+      }
+    }
+  }
+  return [...new Set(found)];
+}
 async function resolveClientDirs(options = {}) {
   if (cachedClientDirs) return cachedClientDirs;
   if (resolvingClientDirs) return resolvingClientDirs;
@@ -167,7 +220,8 @@ async function resolveClientDirs(options = {}) {
     const known = [...new Set([...fixed, ...DEFAULT_CLIENT_DIRS].filter(Boolean))].filter(isDirectory);
     if (known.length) return (cachedClientDirs = known);
     const fromProcess = await leagueClientDirFromProcess();
-    return (cachedClientDirs = [...new Set([fromProcess].filter(Boolean))].filter(isDirectory));
+    const scanned = findClientDirsOnDrives();
+    return (cachedClientDirs = [...new Set([fromProcess, ...scanned].filter(Boolean))].filter(isDirectory));
   })();
   try { return await resolvingClientDirs; } finally { resolvingClientDirs = null; }
 }
@@ -176,7 +230,7 @@ async function findUxLogConnections(options = {}) {
   const found = [];
   for (const dir of dirs) {
     let names = [];
-    try { names = fs.readdirSync(dir).filter(name => /_LeagueClientUx\.log$/i.test(name)); } catch { continue; }
+    try { names = fs.readdirSync(dir).filter(name => /(?:^|_)LeagueClientUx\.log$/i.test(name)); } catch { continue; }
     const ranked = names.map(name => {
       const full = require('path').join(dir, name);
       let mtime = 0;
@@ -201,25 +255,54 @@ async function firstReachable(candidates) {
   }
   return null;
 }
-async function discoverLcuConnection(options = {}) {
-  if (options.commandLine) return parseRiotClientArgs(options.commandLine);
-  if (process.env.RIOT_CLIENT_COMMAND_LINE) return parseRiotClientArgs(process.env.RIOT_CLIENT_COMMAND_LINE);
+function traceEntry(trace, step, status, detail) {
+  trace.push({ step, status, detail: detail == null ? '' : String(detail) });
+}
+// 返回 { connection, trace }：trace 记录每一级发现结果，供控台数据源面板与诊断报告显示「卡在哪一步」。
+async function discoverLcuConnectionDetailed(options = {}) {
+  const trace = [];
+  const args = options.commandLine || process.env.RIOT_CLIENT_COMMAND_LINE;
+  if (args) {
+    const parsed = parseRiotClientArgs(args);
+    traceEntry(trace, '启动参数', parsed ? 'hit' : 'miss', parsed ? '--app-port=' + parsed.port : '命令行中没有合法的 --app-port 与 --remoting-auth-token');
+    return { connection: parsed, trace };
+  }
+  traceEntry(trace, '启动参数', 'miss', '未提供 RIOT_CLIENT_COMMAND_LINE');
   const env = connectionFromEnv(options.env || process.env);
-  if (env) return env;
-  const uxConnections = await findUxLogConnections(options);
+  traceEntry(trace, '环境变量', env ? 'hit' : 'miss', env ? 'RIOT_LCU_PORT=' + env.port : 'RIOT_LCU_PORT / RIOT_REMOTING_AUTH_TOKEN 未设置');
+  if (env) return { connection: env, trace };
+  let dirs = options.dirs;
+  if (!dirs) { try { dirs = await resolveClientDirs(options); } catch { dirs = []; } }
+  traceEntry(trace, '客户端目录', dirs && dirs.length ? 'hit' : 'miss', dirs && dirs.length ? dirs.join(' | ') : '未找到 LeagueClient 安装目录（已查常见路径与盘符浅扫）');
+  const uxConnections = await findUxLogConnections({ ...options, dirs: dirs || [] });
+  traceEntry(trace, 'Ux 日志', uxConnections.length ? 'hit' : 'miss', uxConnections.length ? uxConnections.map(c => (c.logPath || 'Ux日志') + ' → 端口 ' + c.port).join(' | ') : '没有找到带 --app-port 的 LeagueClientUx.log');
   if (uxConnections.length) {
     const alive = await firstReachable(uxConnections);
-    return alive || uxConnections[0];
+    traceEntry(trace, 'Ux 端口连通性', alive ? 'hit' : 'warn', alive ? '端口 ' + alive.port + ' 可访问' : '日志中的端口当前均不可访问（客户端可能已重启）');
+    return { connection: alive || uxConnections[0], trace };
   }
   const commandLine = await findClientCommandLine();
   const fromArgs = parseRiotClientArgs(commandLine);
-  if (fromArgs) return fromArgs;
-  return findCachedLcuPort([process.env.LOCALAPPDATA + '/Riot Games/League of Legends/Cache/Local Storage/leveldb']);
+  traceEntry(trace, '进程命令行', fromArgs ? 'hit' : 'miss', fromArgs ? '--app-port=' + fromArgs.port : '未从 LeagueClient.exe / RiotClientServices.exe 读到启动参数（客户端管理员运行时本程序也需管理员权限）');
+  if (fromArgs) return { connection: fromArgs, trace };
+  const cacheRoots = [
+    (process.env.LOCALAPPDATA || '') + '/Riot Games/League of Legends/Cache/Local Storage/leveldb',
+    (process.env.APPDATA || '') + '/Riot Games/League of Legends/Cache/Local Storage/leveldb'
+  ];
+  const cached = findCachedLcuPort(cacheRoots);
+  traceEntry(trace, '客户端缓存', cached ? 'hit' : 'miss', cached ? '端口 ' + cached.port : '未在 leveldb 缓存中找到 https://127.0.0.1:<port>');
+  return { connection: cached, trace };
+}
+async function discoverLcuConnection(options = {}) {
+  const result = await discoverLcuConnectionDetailed(options);
+  return result.connection;
 }
 module.exports.parseRiotClientArgs = parseRiotClientArgs;
 module.exports.connectionFromEnv = connectionFromEnv;
 module.exports.findClientCommandLine = findClientCommandLine;
 module.exports.discoverLcuConnection = discoverLcuConnection;
+module.exports.discoverLcuConnectionDetailed = discoverLcuConnectionDetailed;
+module.exports.findClientDirsOnDrives = findClientDirsOnDrives;
 module.exports.findCachedLcuPort = findCachedLcuPort;
 module.exports.parseUxLog = parseUxLog;
 module.exports.readHead = readHead;
@@ -239,7 +322,13 @@ async function probeLcuConnection(input, options = {}) {
     const phase = await requestJson(`https://127.0.0.1:${connection.port}/lol-gameflow/v1/gameflow-phase`, { headers: { Authorization: `Basic ${auth}` } });
     return { ok: true, source: "lcu", phase, port: connection.port, discovery: connection.source || "lockfile" };
   } catch (e) {
-    return { ok: false, source: "lcu", reason: e.message, port: connection.port, discovery: connection.source || "lockfile" };
+    const message = e && e.message ? e.message : "unknown";
+    let hint = "";
+    if (/HTTP 404/.test(message)) hint = "端口有响应但不是 League 客户端 API（常见于误用了 Riot Client 端口）；请确认游戏客户端已启动并点「重新探测数据源」。";
+    else if (/HTTP 401|HTTP 403/.test(message)) hint = "认证失败：remoting-auth-token 与当前客户端不匹配，重启客户端后重试。";
+    else if (/ECONNREFUSED/i.test(message)) hint = "端口拒绝连接：发现的端口已过期，客户端可能重启过。";
+    else if (/certificate|SSL|TLS/i.test(message)) hint = "TLS 握手失败：该端口可能不是 LCU。";
+    return { ok: false, source: "lcu", reason: message, hint, port: connection.port, discovery: connection.source || "lockfile" };
   }
 }
 module.exports.probeLcu = probeLcuConnection;

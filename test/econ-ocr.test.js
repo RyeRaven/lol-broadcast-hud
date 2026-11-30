@@ -386,11 +386,20 @@ test('econ-ocr：协议流失效时 OCR 保持期内的 totalGold 不被清掉�
   t.after(() => stopRun(live));
   await waitForOutput(live, /fake live client on \d+/);
   const port = await allocatePort();
+  // 测试必须自带 live 模式配置：开发机 data/config.json 可能停在 mock（HUD 截图遗留），
+  // 启动即开演演示剧本会让选手列表周期性清空，本用例就会随机抓到空数组。
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-econ-'));
+  fs.mkdirSync(path.join(dataDir, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'data', 'config.json'), JSON.stringify({ mode: 'live', phase: 'draft', tournamentName: 'Econ OCR Test' }));
+  t.after(() => { try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch {} });
   const app = { child: spawnNode('src/main.js', [], {
     PORT: String(port),
     LIVE_CLIENT_URL: 'http://127.0.0.1:' + livePort,
+    RB_DATA_DIR: dataDir,
+    // 非空 token 才能让连接发现走 environment（端口 9 不通），否则会回退 ux_log 找到本机真实 LCU，
+    // 真实客户端阶段轮询会周期性清空 players，回归窗口不可信。
     RIOT_LCU_PORT: '9',
-    RIOT_REMOTING_AUTH_TOKEN: '',
+    RIOT_REMOTING_AUTH_TOKEN: 'dummy-token',
     RIOT_CLIENT_COMMAND_LINE: '',
     RIOT_LOCKFILE: ''
   }) };

@@ -6,7 +6,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { requestJson, probeLcu, probeLiveClient, fetchLcuJson, discoverLcuConnection, dataDragonUrl } = require('./data-sources');
+const { requestJson, probeLcu, probeLiveClient, fetchLcuJson, discoverLcuConnection, discoverLcuConnectionDetailed, dataDragonUrl } = require('./data-sources');
 const { normalizeDraftSession } = require('./draft');
 const { loadChampionIndex } = require('./champions');
 const { DEFAULT_VERSION, CHAMPION_TABLE } = require('./assets');
@@ -23,6 +23,7 @@ const { createPixelBarStore, handlePixelBarsApi, applyBarsToPlayers } = require(
 const { createEconOcrStore, handleEconOcrApi, applyEconOcrToPlayers } = require('./econ-ocr');
 const { createOcrSupervisor } = require('./ocr-supervisor');
 const { parseRoflResult, buildRoflPostGame } = require('./rofl-result');
+const { buildDiagnostics } = require('./diagnostics');
 const { createProtocolFeedStore, handleProtocolFeedApi, applyProtocolToPlayers, protocolPresence, isExactField, isDecodedField, decodedPrecision } = require('./protocol-feed');
 const { state, saveConfig, createMockPlayers, getObsConfig, setObsConfig, handleBroadcastCueApi, applyBroadcastCue, dataDir } = require('./app-state');
 const { readBroadcastConfig, saveBroadcastConfig, handleBroadcastConfigApi } = require('./broadcast-config');
@@ -132,6 +133,7 @@ const { hudEditorPage, handleHudLayoutApi } = require('./pages/hud-editor');
 const { resultBroadcastPage, transitionPage } = require('./pages/result-broadcast');
 const { mvpBroadcastPage } = require('./pages/mvp-broadcast');
 const { stageBroadcastPage } = require('./pages/stage-broadcast');
+const { notFoundPage } = require('./pages/not-found');
 
 const PORT = Number(process.env.PORT || 3210);
 const LIVE_CLIENT_URL = process.env.LIVE_CLIENT_URL || 'https://127.0.0.1:2999';
@@ -197,7 +199,15 @@ loadItemIndex().catch(() => {});
 
 // 客户端重启会换端口和 token：请求失败时缓存立即失效，下一轮轮询（1.2s）重新发现；
 // 只有发现本身失败才做 4 秒退避，避免反复拉起 PowerShell。
-const lcuConnections = createLcuConnectionManager({ discover: discoverLcuConnection });
+// 每次连接发现都留一份 trace，控台「数据源」面板与诊断报告据此显示卡在哪一步。
+let lastLcuDiscovery = null;
+const lcuConnections = createLcuConnectionManager({
+  discover: async () => {
+    const detail = await discoverLcuConnectionDetailed();
+    lastLcuDiscovery = { at: Date.now(), trace: detail.trace || [], connection: detail.connection || null };
+    return detail.connection;
+  }
+});
 const getLcuConnection = force => lcuConnections.get(force);
 function championLabel(championId) {
   const numeric = Number(championId);
@@ -1308,7 +1318,41 @@ const server = http.createServer((req,res)=>{
   if (url.pathname === '/api/uploads/logo' && req.method === 'POST') { handleLogoUploadApi(req, res, url, { json }); return; }
   if (url.pathname === '/api/hud-calib') { handleHudCalibApi(req, res, url); return; }
   if (url.pathname === '/api/hud-layout') { handleHudLayoutApi(req, res, url, broadcastLayout); return; }
-  if (url.pathname === '/api/sources') { const force = url.searchParams.get('refresh') === '1'; const lockfile = process.env.RIOT_LOCKFILE || path.join(process.env.LOCALAPPDATA || '', 'Riot Games', 'Riot Client', 'Config', 'lockfile'); Promise.all([getLcuConnection(force).then(c => probeLcu(c || lockfile)), probeLiveClient({ url: LIVE_CLIENT_URL })]).then(results => json(res, 200, { results, live: state.live })).catch(error => json(res, 500, { error: error.message })); return; }
+  if (url.pathname === '/api/sources') {
+    const force = url.searchParams.get('refresh') === '1';
+    const lockfile = process.env.RIOT_LOCKFILE || path.join(process.env.LOCALAPPDATA || '', 'Riot Games', 'Riot Client', 'Config', 'lockfile');
+    const enrichLcu = probe => {
+      if (!probe || typeof probe !== 'object') return probe;
+      const info = lastLcuDiscovery || {};
+      const trace = Array.isArray(info.trace) ? info.trace : [];
+      const firstMiss = trace.find(item => item && item.status !== 'hit');
+      return Object.assign({}, probe, {
+        trace,
+        stage: probe.ok ? null : (firstMiss ? firstMiss.step : (trace.length ? null : '尚未执行连接发现')),
+        discovery: probe.discovery || (info.connection && info.connection.source) || null,
+        hint: probe.hint || ''
+      });
+    };
+    Promise.all([getLcuConnection(force).then(c => probeLcu(c || lockfile)), probeLiveClient({ url: LIVE_CLIENT_URL })]).then(results => {
+      const list = Array.isArray(results) ? results.slice() : results;
+      if (Array.isArray(list) && list[0] && list[0].source === 'lcu') list[0] = enrichLcu(list[0]);
+      json(res, 200, { results: list, live: state.live });
+    }).catch(error => json(res, 500, { error: error.message }));
+    return;
+  }
+  if (url.pathname === '/api/diagnostics' && req.method === 'GET') {
+    const info = lastLcuDiscovery || {};
+    const trace = Array.isArray(info.trace) ? info.trace : [];
+    const firstMiss = trace.find(item => item && item.status !== 'hit');
+    const obsConfig = getObsConfig() || {};
+    buildDiagnostics({ port: PORT, state, dataDir, trace, stage: firstMiss ? firstMiss.step : null, obsUrl: obsConfig.url || '' })
+      .then(text => {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment; filename="khada-jhin-diagnostics.txt"', 'Cache-Control': 'no-store' });
+        res.end(text);
+      })
+      .catch(error => json(res, 500, { error: error.message }));
+    return;
+  }
   if (url.pathname === '/api/replay' && req.method === 'GET') { replay.readReplayState().then(result => json(res, 200, result)).catch(error => json(res, 500, { connected: false, error: error.message })); return; }
   if (url.pathname === '/api/replay/camera' && req.method === 'POST') { readBody(req, res).then(body => replay.setCamera(body)).then(result => json(res, 200, { ok: true, result })).catch(error => json(res, error.statusCode || 500, { ok: false, error: error.message })); return; }
   if (url.pathname === '/api/replay/playback' && req.method === 'POST') { readBody(req, res).then(body => replay.setPlayback(body)).then(result => json(res, 200, { ok: true, result })).catch(error => json(res, error.statusCode || 500, { ok: false, error: error.message })); return; }
@@ -1339,6 +1383,29 @@ const server = http.createServer((req,res)=>{
   if (url.pathname === '/api/phase' && req.method === 'POST') { readBody(req, res).then(body => { state.phase = normalizePhase(body && body.phase); if (state.mode === 'mock') state.demo.playing = false; broadcast(); json(res,200,{ok:true,phase:state.phase}); }).catch(error => { if (!res.headersSent) json(res, error.statusCode || 500, { ok: false, error: error.message }); }); return; }
   if (url.pathname === '/api/config' && req.method === 'POST') { readBody(req, res).then(body => { if (body.tournamentName !== undefined) state.tournamentName = normalizeTournamentName(body.tournamentName); if (body.mode !== undefined) { if (body.mode !== 'mock' && body.mode !== 'live') throw badRequest('invalid_mode'); if (body.mode === 'mock') startMockSession(); else exitMockSession(); } if (body.phase !== undefined) state.phase = normalizePhase(body.phase); saveConfig(); broadcast(); json(res,200,{ok:true}); }).catch(error => { if (!res.headersSent) json(res, error.statusCode || 500, { ok: false, error: error.message }); }); return; }
   const sendPage = html => { res.setHeader('Content-Type','text/html; charset=utf-8'); res.setHeader('Cache-Control','no-store'); return res.end(html); };
+  // 旧版/手填路径兼容：302 到当前页面，避免用户只看到 Not found。
+  const LEGACY_ROUTE_REDIRECTS = {
+    '/overlay/hud': '/overlay/hud-broadcast',
+    '/overlay/result': '/broadcast/result',
+    '/overlay/ingame': '/overlay/ingame-top',
+    '/overlay/bp-broadcast': '/overlay/bp',
+    '/broadcast/ingame-top': '/overlay/ingame-top',
+    '/broadcast/ingame-bottom': '/overlay/ingame-bottom',
+    '/broadcast/postgame': '/overlay/postgame',
+    '/hud': '/overlay/hud-broadcast',
+    '/result': '/broadcast/result',
+    '/bp': '/overlay/bp',
+    '/stage': '/broadcast/stage',
+    '/mvp': '/broadcast/mvp',
+    '/index.html': '/',
+    '/console': '/'
+  };
+  if (Object.prototype.hasOwnProperty.call(LEGACY_ROUTE_REDIRECTS, url.pathname)) {
+    res.writeHead(302, { Location: LEGACY_ROUTE_REDIRECTS[url.pathname], 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+  if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
   if (url.pathname === '/') return sendPage(consolePage(PORT));
   if (url.pathname === '/overlay/hud-calibrate' || url.pathname === '/broadcast/hud-calibrate') return sendPage(hudCalibratePage());
   if (url.pathname === '/overlay/hud-editor' || url.pathname === '/broadcast/hud-editor') return sendPage(hudEditorPage());
@@ -1352,7 +1419,10 @@ const server = http.createServer((req,res)=>{
   if (url.pathname === '/styles.css') { serveStyles(res); return; }
   if (url.pathname.startsWith('/assets/')) { serveAsset(res, url.pathname.slice('/assets/'.length)); return; }
   if (url.pathname.startsWith('/api/splash/')) { handleSplashApi(req, res, url); return; }
-  res.writeHead(404); res.end('Not found');
+  // API 未匹配返回 JSON（OBS/前端能直接读 error），页面返回带端口与可用地址清单的 HTML 404。
+  if (url.pathname.startsWith('/api/')) { json(res, 404, { error: 'not_found', path: url.pathname, port: PORT }); return; }
+  res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(notFoundPage(PORT, url.pathname));
 });
 // 监听失败属于启动期错误（例如端口被占用），必须显式退出并给出可读原因，
 // 不能被上面的 uncaughtException 兜底吞掉而留下一个「进程活着但没在服务」的假象。

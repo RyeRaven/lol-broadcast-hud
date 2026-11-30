@@ -39,3 +39,10 @@ test('requestJson 在响应超过 maxResponseBytes 时立即中断并报错', as
 const { parseRiotClientArgs, connectionFromEnv } = require("../src/data-sources");
 test("parses startup args", () => assert.deepEqual(parseRiotClientArgs("LeagueClient.exe --app-port=12345 --remoting-auth-token=abcXYZ"), { port: 12345, password: "abcXYZ", protocol: "https", source: "startup_args" }));
 test("reads env connection", () => assert.deepEqual(connectionFromEnv({ RIOT_LCU_PORT: "23456", RIOT_REMOTING_AUTH_TOKEN: "token" }), { port: 23456, password: "token", protocol: "https", source: "environment" }));
+test("startup args 不把 --riotclient-app-port 当成游戏端口", () => {
+  assert.equal(parseRiotClientArgs("RiotClientServices.exe --riotclient-app-port=5555 --remoting-auth-token=t"), null);
+  assert.deepEqual(
+    parseRiotClientArgs("LeagueClient.exe --riotclient-app-port=5555 --app-port=6666 --remoting-auth-token=zzz"),
+    { port: 6666, password: "zzz", protocol: "https", source: "startup_args" }
+  );
+});

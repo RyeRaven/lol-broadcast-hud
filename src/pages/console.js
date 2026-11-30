@@ -246,6 +246,22 @@ function renderHealth(state, sources) {
   } else {
     setHealth('lcu', 'idle', '等待探测', '--');
   }
+  var lcuDiag = byId('lcuDiag');
+  if (lcuDiag) {
+    if (lcuProbe && !lcuProbe.ok) {
+      var diagParts = [];
+      if (lcuProbe.discovery) diagParts.push('发现方式 ' + lcuProbe.discovery);
+      if (lcuProbe.port) diagParts.push('端口 ' + lcuProbe.port);
+      if (lcuProbe.stage) diagParts.push('卡在「' + lcuProbe.stage + '」');
+      var diagText = diagParts.join(' · ');
+      if (lcuProbe.hint) diagText += (diagText ? ' — ' : '') + lcuProbe.hint;
+      lcuDiag.textContent = diagText;
+    } else if (lcuProbe && lcuProbe.ok) {
+      lcuDiag.textContent = (lcuProbe.discovery ? '发现方式 ' + lcuProbe.discovery + ' · ' : '') + '端口 ' + (lcuProbe.port || '?');
+    } else {
+      lcuDiag.textContent = '';
+    }
+  }
 
   if (liveProbe) {
     if (liveProbe.ok) setHealth('live', 'ok', '已连接 · 端口 ' + (liveProbe.port || 2999), 'OK');
@@ -1469,6 +1485,26 @@ function bindControls() {
   });
   var refresh = byId('refreshSources');
   if (refresh) refresh.addEventListener('click', function () { refreshSources(true); toast('正在重新探测数据源…'); });
+  var exportDiag = byId('exportDiagnostics');
+  if (exportDiag) exportDiag.addEventListener('click', function () {
+    exportDiag.disabled = true;
+    fetch('/api/diagnostics').then(function (response) {
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return response.blob();
+    }).then(function (blob) {
+      var url = URL.createObjectURL(blob);
+      var anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'khada-jhin-diagnostics.txt';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+      toast('诊断报告已导出，可直接发给开发者');
+    }).catch(function (error) {
+      toast('导出诊断失败：' + error.message, true);
+    }).then(function () { exportDiag.disabled = false; });
+  });
   document.querySelectorAll('[data-cue]').forEach(function (button) {
     button.addEventListener('click', function () { cueCommand(button.getAttribute('data-cue'), button); });
   });
@@ -2423,7 +2459,9 @@ function consolePage(port) {
       <div class="health-row idle" data-health="obs"><span class="health-dot"></span><div class="health-copy"><b>OBS WebSocket</b><small>未配置</small></div><em>--</em></div>
       <div class="health-row idle" data-health="replay"><span class="health-dot"></span><div class="health-copy"><b>Replay API</b><small>未检测到回放</small></div><em>--</em></div>
       </div>
+      <div class="footnote" id="lcuDiag"></div>
       <button type="button" id="refreshSources" class="btn ghost wide">重新探测数据源</button>
+      <button type="button" id="exportDiagnostics" class="btn ghost wide">导出诊断报告</button>
       </section>
         <section class="panel"><div class="panel-head"><h2>首发阵容</h2><span class="kicker">STARTING LINEUP</span></div>
           <div class="c2-lineup">
