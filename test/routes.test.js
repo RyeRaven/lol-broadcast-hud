@@ -22,14 +22,17 @@ function allocatePort() {
 }
 
 function spawnNode(args, env) {
-  return spawn(process.execPath, args, {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khada-routes-'));
+  const child = spawn(process.execPath, args, {
     cwd: ROOT,
     env: Object.assign({}, process.env, {
-      RB_DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'khada-routes-')),
+      RB_DATA_DIR: dataDir,
       RB_OCR_SUPERVISE: '0'
     }, env),
     stdio: ['ignore', 'pipe', 'pipe']
   });
+  child.rbDataDir = dataDir;
+  return child;
 }
 
 function waitForOutput(child, needle, timeoutMs = 15000) {
@@ -54,14 +57,17 @@ function stopRun(child) {
   });
 }
 
-function request(port, method, urlPath) {
+function request(port, method, urlPath, body) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath }, res => {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    const headers = payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {};
+    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, res => {
       const chunks = [];
       res.on('data', c => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
     });
     req.on('error', reject);
+    if (payload) req.write(payload);
     req.end();
   });
 }
@@ -104,6 +110,51 @@ test('友好 404、旧路径跳转、favicon 与诊断下载', async () => {
     assert.match(String(diagnostics.headers['content-disposition']), /attachment/);
     assert.match(diagnostics.body, /Khada Jhin 诊断报告/);
     assert.match(diagnostics.body, /应用版本：/);
+
+    const initialLcu = await request(port, 'GET', '/api/lcu-config');
+    assert.equal(initialLcu.status, 200);
+    const initialConfig = JSON.parse(initialLcu.body);
+    assert.equal(initialConfig.mode, 'auto');
+    assert.equal(initialConfig.hasToken, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(initialConfig, 'token'), false);
+
+    const manual = await request(port, 'POST', '/api/lcu-config', { mode: 'manual', port: 54321, token: 'manual-secret' });
+    assert.equal(manual.status, 200);
+    const manualConfig = JSON.parse(manual.body);
+    assert.equal(manualConfig.ok, true);
+    assert.equal(manualConfig.lcu.mode, 'manual');
+    assert.equal(manualConfig.lcu.port, 54321);
+    assert.equal(manualConfig.lcu.hasToken, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(manualConfig.lcu, 'token'), false);
+
+    const stateAfterManual = await request(port, 'GET', '/api/state');
+    assert.equal(stateAfterManual.status, 200);
+    assert.equal(stateAfterManual.body.includes('manual-secret'), false);
+
+    const savedConfig = JSON.parse(fs.readFileSync(path.join(child.rbDataDir, 'data', 'config.json'), 'utf8'));
+    assert.equal(savedConfig.lcu.mode, 'manual');
+    assert.equal(savedConfig.lcu.port, 54321);
+    assert.equal(JSON.stringify(savedConfig).includes('manual-secret'), false);
+
+    const manualDiagnostics = await request(port, 'GET', '/api/diagnostics');
+    assert.equal(manualDiagnostics.status, 200);
+    assert.match(manualDiagnostics.body, /连接模式：手动/);
+    assert.match(manualDiagnostics.body, /手动 token：已设置（不输出）/);
+    assert.equal(manualDiagnostics.body.includes('manual-secret'), false);
+
+    const invalidManual = await request(port, 'POST', '/api/lcu-config', { mode: 'manual' });
+    assert.equal(invalidManual.status, 400);
+    assert.equal(JSON.parse(invalidManual.body).error, 'manual_requires_lockfile_or_port');
+
+    const missingToken = await request(port, 'POST', '/api/lcu-config', { mode: 'manual', port: 54322 });
+    assert.equal(missingToken.status, 400);
+    assert.equal(JSON.parse(missingToken.body).error, 'manual_token_required');
+
+    const auto = await request(port, 'POST', '/api/lcu-config', { mode: 'auto' });
+    assert.equal(auto.status, 200);
+    const autoConfig = JSON.parse(auto.body);
+    assert.equal(autoConfig.lcu.mode, 'auto');
+    assert.equal(autoConfig.lcu.hasToken, false);
   } finally {
     await stopRun(child);
   }

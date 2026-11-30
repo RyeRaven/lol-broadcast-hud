@@ -35,6 +35,14 @@ function formatDiagnostics(input = {}) {
   lines.push('');
   lines.push('== League 客户端（LCU）==');
   lines.push('状态：' + (lcu.connected ? '已连接' : '未连接'));
+  if (lcu.config) {
+    lines.push('连接模式：' + (lcu.config.mode === 'manual' ? '手动' : '自动'));
+    if (lcu.config.mode === 'manual') {
+      if (lcu.config.lockfilePath) lines.push('手动 lockfile：' + lcu.config.lockfilePath);
+      if (lcu.config.port) lines.push('手动端口：' + lcu.config.port);
+      lines.push('手动 token：' + (lcu.config.hasToken ? '已设置（不输出）' : '未设置'));
+    }
+  }
   lines.push('发现方式：' + (lcu.discovery || '无'));
   lines.push('端口：' + (lcu.port == null ? '无' : lcu.port));
   if (lcu.stage) lines.push('卡在：' + lcu.stage);
@@ -97,7 +105,7 @@ async function buildDiagnostics(options = {}) {
     nodeVersion: process.version,
     electronVersion: (process.versions && process.versions.electron) || '',
     dataDir: options.dataDir,
-    lcu: { connected: !!lcu.connected, discovery: lcu.discovery, port: lcu.port, lastError: lcu.lastError, stage: options.stage },
+    lcu: { connected: !!lcu.connected, discovery: lcu.discovery, port: lcu.port, lastError: lcu.lastError, stage: options.stage, config: options.lcuConfig },
     probe: options.probe,
     trace: options.trace,
     obs: { connected: !!(obs && obs.connected), url: options.obsUrl },

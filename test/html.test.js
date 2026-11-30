@@ -71,4 +71,12 @@ test('console page inline script parses and exposes OBS record/stream/replay con
   assert.ok(html.includes('SEEN_TIMELINE_LIMIT'));
   assert.ok(html.includes('riftbroadcast:service-down'));
   assert.ok(html.includes('riftbroadcast:service-up'));
+  assert.ok(html.includes('id="lcuManual"'));
+  assert.ok(html.includes('id="lcuLockfilePath"'));
+  assert.ok(html.includes('id="lcuManualPort"'));
+  assert.ok(html.includes('id="lcuManualToken"'));
+  assert.ok(html.includes('id="lcuManualSave"'));
+  assert.ok(html.includes('id="lcuManualAuto"'));
+  assert.ok(html.includes("fetchJson('/api/lcu-config')"));
+  assert.ok(html.includes("postJson('/api/lcu-config'"));
 });

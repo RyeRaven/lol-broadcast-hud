@@ -49,6 +49,31 @@ function requestJson(url, options = {}) {
   });
 }
 function readRiotLockfile(file) { if (!fs.existsSync(file)) return null; const p = fs.readFileSync(file, 'utf8').trim().split(':'); if (p.length < 5) return null; return { process: p[0], pid: Number(p[1]), port: Number(p[2]), password: p[3], protocol: p[4] }; }
+// 手动连接：优先 lockfile（客户端重启后仍能读到新端口/token），其次端口 + remoting-auth-token。
+// 返回 {connection, reason}；connection 为 null 时 reason 用于控台提示和诊断报告，绝不包含 token。
+function manualLcuConnection(config) {
+  const source = config && typeof config === 'object' ? config : {};
+  if (source.mode !== 'manual') return { connection: null, reason: 'not_manual' };
+  const lockfilePath = String(source.lockfilePath == null ? '' : source.lockfilePath).trim();
+  let lockError = null;
+  if (lockfilePath) {
+    try {
+      const lock = readRiotLockfile(lockfilePath);
+      if (lock && Number(lock.port) > 0) return { connection: { ...lock, source: 'manual_lockfile' }, reason: null };
+      lockError = 'manual_lockfile_unreadable';
+    } catch {
+      lockError = 'manual_lockfile_unreadable';
+    }
+  }
+  const port = Number(source.port);
+  const token = String(source.token == null ? '' : source.token).trim();
+  if (Number.isInteger(port) && port > 0 && port < 65536 && token) {
+    return { connection: { port, password: token, protocol: 'https', source: 'manual' }, reason: null };
+  }
+  if (lockError) return { connection: null, reason: lockError };
+  if (Number.isInteger(port) && port > 0 && port < 65536) return { connection: null, reason: 'manual_token_missing' };
+  return { connection: null, reason: 'manual_config_missing' };
+}
 async function probeLcu(file) { const lock = readRiotLockfile(file); if (!lock) return { ok: false, source: 'lcu', reason: 'lockfile_not_found' }; try { const auth = Buffer.from(`riot:${lock.password}`).toString('base64'); const phase = await requestJson(`https://127.0.0.1:${lock.port}/lol-gameflow/v1/gameflow-phase`, { headers: { Authorization: `Basic ${auth}` } }); return { ok: true, source: 'lcu', phase, port: lock.port }; } catch (e) { return { ok: false, source: 'lcu', reason: e.message, port: lock.port }; } }
 function liveClientBase(input = process.env.LIVE_CLIENT_URL || 'https://127.0.0.1:2999') {
   if (input && typeof input === 'object') {
@@ -297,6 +322,7 @@ async function discoverLcuConnection(options = {}) {
   const result = await discoverLcuConnectionDetailed(options);
   return result.connection;
 }
+module.exports.manualLcuConnection = manualLcuConnection;
 module.exports.parseRiotClientArgs = parseRiotClientArgs;
 module.exports.connectionFromEnv = connectionFromEnv;
 module.exports.findClientCommandLine = findClientCommandLine;

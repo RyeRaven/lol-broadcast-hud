@@ -32,6 +32,7 @@ var latestState = null;
 var latestSources = null;
 var latestReplay = null;
 var latestDirector = null;
+var latestLcuConfig = null;
 var directorDirty = false;
 var broadcastConfigDraft = null;
 var eventItems = [];
@@ -665,6 +666,35 @@ function refreshSources(force) {
     latestSources = { error: error.message || String(error), results: [] };
     renderHealth(latestState, latestSources);
   });
+}
+
+function renderLcuConfig(config) {
+  latestLcuConfig = config || null;
+  var manual = !!(config && config.mode === 'manual');
+  var details = byId('lcuManual');
+  if (details && manual) details.open = true;
+  var status = byId('lcuManualStatus');
+  if (status) {
+    if (!config) status.textContent = '当前：未读取到配置';
+    else if (!manual) status.textContent = '当前：自动发现';
+    else {
+      var parts = ['当前：手动连接'];
+      if (config.lockfilePath) parts.push('lockfile');
+      else if (config.port) parts.push('端口 ' + config.port);
+      if (config.hasToken) parts.push('token 已设置');
+      status.textContent = parts.join(' · ');
+    }
+  }
+  var lock = byId('lcuLockfilePath');
+  if (lock && document.activeElement !== lock) lock.value = (config && config.lockfilePath) || '';
+  var port = byId('lcuManualPort');
+  if (port && document.activeElement !== port) port.value = config && config.port ? String(config.port) : '';
+  var token = byId('lcuManualToken');
+  if (token) token.placeholder = config && config.hasToken ? '已设置（留空保持）' : '仅本次运行，不落盘';
+}
+
+function loadLcuConfig() {
+  return fetchJson('/api/lcu-config').then(renderLcuConfig).catch(function () {});
 }
 
 function applyState(state) {
@@ -1485,6 +1515,48 @@ function bindControls() {
   });
   var refresh = byId('refreshSources');
   if (refresh) refresh.addEventListener('click', function () { refreshSources(true); toast('正在重新探测数据源…'); });
+  var lcuSave = byId('lcuManualSave');
+  if (lcuSave) lcuSave.addEventListener('click', function () {
+    var lockfilePath = (byId('lcuLockfilePath') || {}).value || '';
+    var portText = (byId('lcuManualPort') || {}).value || '';
+    var tokenInput = byId('lcuManualToken');
+    var token = tokenInput ? tokenInput.value : '';
+    var port = portText.trim() ? Number(portText) : null;
+    if (portText.trim() && (!Number.isInteger(port) || port <= 0 || port > 65535)) { toast('端口必须是 1-65535 的整数', true); return; }
+    if (!lockfilePath.trim() && !port) { toast('请填写 lockfile 路径，或端口 + token', true); return; }
+    var keepToken = !!(latestLcuConfig && latestLcuConfig.hasToken && latestLcuConfig.port === port);
+    if (!lockfilePath.trim() && !token.trim() && !keepToken) { toast('端口方式需要 remoting-auth-token（端口变化后请重新粘贴）', true); return; }
+    var payload = { mode: 'manual', lockfilePath: lockfilePath.trim(), port: port };
+    if (token.trim()) payload.token = token.trim();
+    lcuSave.disabled = true;
+    postJson('/api/lcu-config', payload).then(function (data) {
+      lcuSave.disabled = false;
+      if (data && data.ok) {
+        renderLcuConfig(data.lcu);
+        if (tokenInput) tokenInput.value = '';
+        toast('已保存，正在重新连接 LCU');
+        refreshSources(true);
+      } else {
+        toast('保存失败：' + ((data && data.error) || '未知错误'), true);
+      }
+    });
+  });
+  var lcuAuto = byId('lcuManualAuto');
+  if (lcuAuto) lcuAuto.addEventListener('click', function () {
+    lcuAuto.disabled = true;
+    postJson('/api/lcu-config', { mode: 'auto' }).then(function (data) {
+      lcuAuto.disabled = false;
+      if (data && data.ok) {
+        renderLcuConfig(data.lcu);
+        var tokenInput = byId('lcuManualToken');
+        if (tokenInput) tokenInput.value = '';
+        toast('已恢复自动发现');
+        refreshSources(true);
+      } else {
+        toast('切换失败：' + ((data && data.error) || '未知错误'), true);
+      }
+    });
+  });
   var exportDiag = byId('exportDiagnostics');
   if (exportDiag) exportDiag.addEventListener('click', function () {
     exportDiag.disabled = true;
@@ -1546,6 +1618,7 @@ function init() {
   loadDirectorRules();
   renderFeed();
   refreshSources();
+  loadLcuConfig();
   loadReplay();
   loadObs();
   loadSeries();
@@ -2460,6 +2533,23 @@ function consolePage(port) {
       <div class="health-row idle" data-health="replay"><span class="health-dot"></span><div class="health-copy"><b>Replay API</b><small>未检测到回放</small></div><em>--</em></div>
       </div>
       <div class="footnote" id="lcuDiag"></div>
+      <details class="lcu-manual" id="lcuManual">
+      <summary>手动连接 LCU（自动发现失败时使用）</summary>
+      <div class="lcu-manual-body">
+      <div class="field-label">方式一 · lockfile 路径（推荐）</div>
+      <label class="field"><span>lockfile</span><input id="lcuLockfilePath" placeholder="C:/Riot Games/Riot Client/Config/lockfile" autocomplete="off"></label>
+      <div class="field-label">方式二 · 端口 + remoting-auth-token</div>
+      <div class="lcu-manual-row">
+      <label class="field"><span>端口</span><input id="lcuManualPort" inputmode="numeric" placeholder="54321" autocomplete="off"></label>
+      <label class="field"><span>Token</span><input id="lcuManualToken" type="password" placeholder="仅本次运行，不落盘" autocomplete="off"></label>
+      </div>
+      <div class="footnote" id="lcuManualStatus">当前：自动发现</div>
+      <div class="lcu-manual-actions">
+      <button type="button" id="lcuManualSave" class="btn primary">保存并连接</button>
+      <button type="button" id="lcuManualAuto" class="btn ghost">恢复自动发现</button>
+      </div>
+      </div>
+      </details>
       <button type="button" id="refreshSources" class="btn ghost wide">重新探测数据源</button>
       <button type="button" id="exportDiagnostics" class="btn ghost wide">导出诊断报告</button>
       </section>

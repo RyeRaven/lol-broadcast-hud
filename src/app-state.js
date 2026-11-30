@@ -25,10 +25,25 @@ function normalizeObsConfig(value) {
   const ocrSource = String(source.ocrSource == null ? '' : source.ocrSource).trim();
   return { url, password: source.password == null ? '' : String(source.password), ocrSource };
 }
+// 手动 LCU 连接：lockfile 路径或端口+token。token 只保存在进程内存，和 OBS 密码同一条原则。
+function normalizeLcuConfig(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const mode = source.mode === 'manual' ? 'manual' : 'auto';
+  const lockfilePath = String(source.lockfilePath == null ? '' : source.lockfilePath).trim();
+  const portNumber = Number(source.port);
+  const port = Number.isInteger(portNumber) && portNumber > 0 && portNumber < 65536 ? portNumber : null;
+  const token = source.token == null ? '' : String(source.token);
+  return { mode, lockfilePath, port, token };
+}
 // 配置文件只恢复地址；密码仅保存在当前进程内存中，避免明文落盘。
 const initialObsConfig = normalizeObsConfig({
   url: savedConfig.obs && savedConfig.obs.url,
   ocrSource: savedConfig.obs && savedConfig.obs.ocrSource
+});
+const initialLcuConfig = normalizeLcuConfig({
+  mode: savedConfig.lcu && savedConfig.lcu.mode,
+  lockfilePath: savedConfig.lcu && savedConfig.lcu.lockfilePath,
+  port: savedConfig.lcu && savedConfig.lcu.port
 });
 const BROADCAST_CUE_TYPES = Object.freeze(['bp-in', 'hud-in', 'result-in', 'wipe', 'reset']);
 
@@ -86,6 +101,8 @@ state.broadcastCue = { type: '', payload: null, seq: 0, at: null };
 // 自动导播规则：配置字段来自 data/config.json 的 director 段，运行状态在每次评估后刷新。
 state.director = { ...initialDirectorConfig, lastTrigger: null, cooldownRemaining: 0 };
 Object.defineProperty(state, 'obsConfig', { value: initialObsConfig, writable: true, enumerable: false, configurable: true });
+// 手动 LCU 配置同样不可枚举，避免 /api/state 把 token 回显给页面。
+Object.defineProperty(state, 'lcuConfig', { value: initialLcuConfig, writable: true, enumerable: false, configurable: true });
 
 // 无真实对局时的演示数据：10 名选手覆盖蓝红双方，字段与 Live Client Data 归一化结果对齐。
 const MOCK_CHAMPIONS = ['杰斯','瑟提','辛德拉','伊泽瑞尔','泰坦','鳄鱼','赵信','阿狸','厄斐琉斯','蕾欧娜'];
@@ -109,10 +126,13 @@ state.players = initialPlayersForMode(state.mode);
 function saveConfig() {
   try {
     const obsConfig = normalizeObsConfig(state.obsConfig);
+    const lcuConfig = normalizeLcuConfig(state.lcuConfig);
     const text = JSON.stringify({
       tournamentName: state.tournamentName, mode: state.mode, phase: state.phase, autoSwitch: state.autoSwitch,
       // 只持久化连接地址与采集源名；密码不写入磁盘。
       obs: { url: obsConfig.url, ...(obsConfig.ocrSource ? { ocrSource: obsConfig.ocrSource } : {}) },
+      // 手动 LCU 只持久化模式和定位信息；token 不写入磁盘。
+      lcu: { mode: lcuConfig.mode, ...(lcuConfig.lockfilePath ? { lockfilePath: lcuConfig.lockfilePath } : {}), ...(lcuConfig.port ? { port: lcuConfig.port } : {}) },
       director: normalizeDirectorConfig(state.director)
     }, null, 2) + '\n';
     // tmp+rename 原子写：避免半截 config.json 被下次启动读空。
@@ -132,6 +152,29 @@ function setObsConfig(next = {}) {
   state.obsConfig = normalizeObsConfig({ ...current, ...(next && typeof next === 'object' ? next : {}) });
   saveConfig();
   return getObsConfig();
+}
+
+function getLcuConfig() {
+  return normalizeLcuConfig(state.lcuConfig);
+}
+
+// 页面只拿得到 hasToken；token 本身永远不经过 HTTP。
+function publicLcuConfig() {
+  const config = getLcuConfig();
+  return { mode: config.mode, lockfilePath: config.lockfilePath, port: config.port, hasToken: !!config.token };
+}
+
+function setLcuConfig(next = {}) {
+  const current = getLcuConfig();
+  const source = next && typeof next === 'object' ? next : {};
+  const merged = { ...current, ...source };
+  if (!Object.prototype.hasOwnProperty.call(source, 'token')) merged.token = current.token;
+  const normalized = normalizeLcuConfig(merged);
+  // 切回自动发现时立即丢弃内存里的 token，避免它跟着会话一直留着。
+  if (normalized.mode === 'auto') normalized.token = '';
+  state.lcuConfig = normalized;
+  saveConfig();
+  return publicLcuConfig();
 }
 
 function applyBroadcastCue(type, payload) {
@@ -167,4 +210,4 @@ function handleBroadcastCueApi(req, res, url, context = {}) {
   return true;
 }
 
-module.exports = { state, saveConfig, createMockPlayers, createMockDraft, emptyDraft, initialPlayersForMode, dataDir, configPath, normalizeObsConfig, getObsConfig, setObsConfig, BROADCAST_CUE_TYPES, applyBroadcastCue, handleBroadcastCueApi };
+module.exports = { state, saveConfig, createMockPlayers, createMockDraft, emptyDraft, initialPlayersForMode, dataDir, configPath, normalizeObsConfig, getObsConfig, setObsConfig, normalizeLcuConfig, getLcuConfig, publicLcuConfig, setLcuConfig, BROADCAST_CUE_TYPES, applyBroadcastCue, handleBroadcastCueApi };

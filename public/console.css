@@ -128,6 +128,19 @@ html,body{
 .health-row.bad .health-dot{background:var(--red);box-shadow:0 0 8px rgba(255,87,112,.55)}
 .health-row.bad em{color:var(--red);border-color:rgba(255,87,112,.35)}
 
+/* ---------- 手动 LCU 连接 ---------- */
+.lcu-manual{margin-top:10px;border:1px solid rgba(84,122,153,.22);background:rgba(255,255,255,.015)}
+.lcu-manual summary{padding:8px 9px;font-size:10px;font-weight:700;letter-spacing:.4px;color:#9fb2c3;cursor:pointer;list-style:none}
+.lcu-manual summary::-webkit-details-marker{display:none}
+.lcu-manual summary::before{content:"▸";display:inline-block;width:14px;color:#5f7b8f}
+.lcu-manual[open] summary::before{content:"▾"}
+.lcu-manual-body{padding:0 9px 9px;border-top:1px solid rgba(84,122,153,.16)}
+.lcu-manual .field-label{margin-top:9px}
+.lcu-manual label.field{margin:6px 0;font-size:10px}
+.lcu-manual-row{display:grid;grid-template-columns:1fr 1.35fr;gap:7px}
+.lcu-manual-actions{display:grid;grid-template-columns:1.25fr 1fr;gap:6px;margin-top:8px}
+.lcu-manual-actions .btn{width:100%;margin-top:0}
+
 /* ---------- 场景快捷 / Overlay 源 ---------- */
 .scene-quick{display:flex;flex-wrap:wrap;gap:5px;min-height:29px}
 .scene-shortcut{font-size:10px!important;padding:6px 8px!important;background:#08121b!important}

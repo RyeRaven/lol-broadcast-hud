@@ -2,8 +2,31 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs'); const os = require('os'); const path = require('path');
 const http = require('http');
-const { requestJson, readRiotLockfile, dataDragonUrl, liveClientBase } = require('../src/data-sources');
+const { requestJson, readRiotLockfile, manualLcuConnection, dataDragonUrl, liveClientBase } = require('../src/data-sources');
 test('reads Riot lockfile', () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-')); const f = path.join(d, 'lockfile'); fs.writeFileSync(f, 'LeagueClient:1234:54321:secret:https'); assert.deepEqual(readRiotLockfile(f), { process: 'LeagueClient', pid: 1234, port: 54321, password: 'secret', protocol: 'https' }); });
+test('manual LCU 优先读 lockfile 路径', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-'));
+  const f = path.join(d, 'lockfile');
+  fs.writeFileSync(f, 'LeagueClient:1234:54321:secret:https');
+  const result = manualLcuConnection({ mode: 'manual', lockfilePath: f });
+  assert.equal(result.reason, null);
+  assert.equal(result.connection.source, 'manual_lockfile');
+  assert.equal(result.connection.port, 54321);
+  assert.equal(result.connection.password, 'secret');
+});
+test('manual LCU 支持端口 + token，lockfile 失效时回退端口方式', () => {
+  assert.deepEqual(manualLcuConnection({ mode: 'manual', port: '54321', token: 'tok' }).connection, { port: 54321, password: 'tok', protocol: 'https', source: 'manual' });
+  const fallback = manualLcuConnection({ mode: 'manual', lockfilePath: path.join(os.tmpdir(), 'missing-lockfile'), port: 54322, token: 'tok2' });
+  assert.equal(fallback.reason, null);
+  assert.equal(fallback.connection.source, 'manual');
+  assert.equal(fallback.connection.port, 54322);
+});
+test('manual LCU 缺配置时给出明确原因', () => {
+  assert.deepEqual(manualLcuConnection({ mode: 'auto' }), { connection: null, reason: 'not_manual' });
+  assert.equal(manualLcuConnection({ mode: 'manual' }).reason, 'manual_config_missing');
+  assert.equal(manualLcuConnection({ mode: 'manual', port: 54321 }).reason, 'manual_token_missing');
+  assert.equal(manualLcuConnection({ mode: 'manual', lockfilePath: path.join(os.tmpdir(), 'definitely-missing-lockfile') }).reason, 'manual_lockfile_unreadable');
+});
 test('builds Data Dragon URL', () => assert.equal(dataDragonUrl('15.21.1', 'champion', 'Ahri'), 'https://ddragon.leagueoflegends.com/cdn/15.21.1/img/champion/Ahri.png'));
 test('normalizes Live Client URL from full URL, host:port and numeric port', () => {
   assert.equal(liveClientBase('http://127.0.0.1:2999'), 'http://127.0.0.1:2999');
