@@ -125,4 +125,4 @@
 - **404 友好页**：旧 overlay 路由 302 到新地址；未知页面显示当前实际端口和所有可用页面 URL；`/api/*` 未知路径返回 JSON 404；`/favicon.ico` 返回 204。OBS 里填错地址时不再只看到空白页。
 - **一键诊断报告**：控台「数据源健康」可导出 txt，包含应用版本、系统、端口、LCU 发现 trace 与卡点、OBS 地址、应用状态、相关环境变量和客户端进程列表；不输出 token 或密码。
 - **手动连接档**：自动发现失败时可在「等待开始 → 数据源健康 → 连接 LCU」手动连接。三层入口：①自动检测并连接 ②粘贴一行（lockfile 整行 / 启动参数 / lockfile 路径）③高级折叠（lockfile 路径持久化，或端口 + remoting-auth-token，仅本次运行）。token 只保存在进程内存，不写入 `config.json`、`/api/state` 或 `/api/lcu-config`；手动失败不回退默认 Riot lockfile；自动检测失败会给出中文原因（端口过期、客户端未开等）。
-- **验证**：`node --test` 284/284（0.2.5 时 271）；打包冒烟见后续记录。
+- **验证**：`node --test` 284/284（0.2.5 时 271）；打包冒烟 `RIFTBRIDGE_SMOKE=1 PORT=3315` 在 `release/win-unpacked` 实机启动通过七项断言（url / title / port / tray / tray-menu / dom 93 个按钮 / close-to-tray）；捆绑运行时 `run_ocr.py hp --selftest` 输出 `rows=10 bars=20 postable=18 SELFTEST PASS`。
