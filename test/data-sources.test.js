@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs'); const os = require('os'); const path = require('path');
 const http = require('http');
-const { requestJson, readRiotLockfile, manualLcuConnection, dataDragonUrl, liveClientBase } = require('../src/data-sources');
+const { requestJson, readRiotLockfile, manualLcuConnection, parseManualLcuInput, dataDragonUrl, liveClientBase } = require('../src/data-sources');
 test('reads Riot lockfile', () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-')); const f = path.join(d, 'lockfile'); fs.writeFileSync(f, 'LeagueClient:1234:54321:secret:https'); assert.deepEqual(readRiotLockfile(f), { process: 'LeagueClient', pid: 1234, port: 54321, password: 'secret', protocol: 'https' }); });
 test('manual LCU 优先读 lockfile 路径', () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-'));
@@ -20,6 +20,23 @@ test('manual LCU 支持端口 + token，lockfile 失效时回退端口方式', (
   assert.equal(fallback.reason, null);
   assert.equal(fallback.connection.source, 'manual');
   assert.equal(fallback.connection.port, 54322);
+});
+test('parseManualLcuInput 解析 lockfile 整行与启动参数', () => {
+  assert.deepEqual(parseManualLcuInput('LeagueClient:1234:54321:secret:https'), { port: 54321, token: 'secret', lockfilePath: '' });
+  assert.deepEqual(parseManualLcuInput('--app-port=54321 --remoting-auth-token=tok --other=x'), { port: 54321, token: 'tok', lockfilePath: '' });
+  assert.deepEqual(parseManualLcuInput('LeagueClient.exe --app-port=54322 --remoting-auth-token=tok2'), { port: 54322, token: 'tok2', lockfilePath: '' });
+});
+test('parseManualLcuInput 接受 lockfile 路径与客户端目录', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-'));
+  const f = path.join(d, 'lockfile');
+  fs.writeFileSync(f, 'LeagueClient:1234:54321:secret:https');
+  assert.deepEqual(parseManualLcuInput(f), { port: null, token: '', lockfilePath: f });
+  assert.deepEqual(parseManualLcuInput(d), { port: null, token: '', lockfilePath: f });
+});
+test('parseManualLcuInput 空输入与乱码给出原因', () => {
+  assert.deepEqual(parseManualLcuInput(''), { error: 'empty_input' });
+  assert.deepEqual(parseManualLcuInput('hello world'), { error: 'unrecognized_input' });
+  assert.deepEqual(parseManualLcuInput('https://127.0.0.1:54321'), { error: 'unrecognized_input' });
 });
 test('manual LCU 缺配置时给出明确原因', () => {
   assert.deepEqual(manualLcuConnection({ mode: 'auto' }), { connection: null, reason: 'not_manual' });

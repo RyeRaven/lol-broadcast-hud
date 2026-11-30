@@ -668,6 +668,18 @@ function refreshSources(force) {
   });
 }
 
+function lcuErrorMessage(code) {
+  var labels = {
+    empty_input: '请先粘贴 lockfile 整行或启动参数',
+    unrecognized_input: '没认出这行内容；请粘贴 lockfile 整行、--app-port=... --remoting-auth-token=...，或 lockfile 路径',
+    manual_requires_lockfile_or_port: '请填写 lockfile 路径，或端口 + token',
+    manual_token_required: '端口方式需要 remoting-auth-token（端口变化后请重新粘贴）',
+    lcu_not_found: '没有找到正在运行的 League 客户端，请先启动客户端',
+    lcu_unreachable: '找到了端口但连不上，客户端可能刚重启'
+  };
+  return labels[code] || code || '未知错误';
+}
+
 function renderLcuConfig(config) {
   latestLcuConfig = config || null;
   var manual = !!(config && config.mode === 'manual');
@@ -1537,7 +1549,43 @@ function bindControls() {
         toast('已保存，正在重新连接 LCU');
         refreshSources(true);
       } else {
-        toast('保存失败：' + ((data && data.error) || '未知错误'), true);
+        toast('保存失败：' + lcuErrorMessage(data && data.error), true);
+      }
+    });
+  });
+  var lcuDetect = byId('lcuAutoDetect');
+  if (lcuDetect) lcuDetect.addEventListener('click', function () {
+    var status = byId('lcuManualStatus');
+    lcuDetect.disabled = true;
+    if (status) status.textContent = '正在检测 League 客户端…';
+    postJson('/api/lcu-detect', {}).then(function (data) {
+      lcuDetect.disabled = false;
+      if (data && data.ok) {
+        renderLcuConfig(data.lcu);
+        toast('已连接 LCU · 端口 ' + data.port + ' · ' + (data.phase || 'unknown'));
+        refreshSources(true);
+      } else {
+        var message = (data && (data.hint || data.reason || data.error)) || '检测失败';
+        if (status) status.textContent = '未连接：' + message;
+        toast('自动检测失败：' + message, true);
+      }
+    });
+  });
+  var lcuRawSave = byId('lcuRawSave');
+  if (lcuRawSave) lcuRawSave.addEventListener('click', function () {
+    var rawInput = byId('lcuRawInput');
+    var raw = rawInput ? rawInput.value.trim() : '';
+    if (!raw) { toast(lcuErrorMessage('empty_input'), true); return; }
+    lcuRawSave.disabled = true;
+    postJson('/api/lcu-config', { mode: 'manual', raw: raw }).then(function (data) {
+      lcuRawSave.disabled = false;
+      if (data && data.ok) {
+        renderLcuConfig(data.lcu);
+        if (rawInput) rawInput.value = '';
+        toast('已解析并保存，正在连接 LCU');
+        refreshSources(true);
+      } else {
+        toast('解析失败：' + lcuErrorMessage(data && data.error), true);
       }
     });
   });
@@ -1553,7 +1601,7 @@ function bindControls() {
         toast('已恢复自动发现');
         refreshSources(true);
       } else {
-        toast('切换失败：' + ((data && data.error) || '未知错误'), true);
+        toast('切换失败：' + lcuErrorMessage(data && data.error), true);
       }
     });
   });
@@ -2534,20 +2582,30 @@ function consolePage(port) {
       </div>
       <div class="footnote" id="lcuDiag"></div>
       <details class="lcu-manual" id="lcuManual">
-      <summary>手动连接 LCU（自动发现失败时使用）</summary>
+      <summary>连接 LCU（自动发现失败时使用）</summary>
       <div class="lcu-manual-body">
-      <div class="field-label">方式一 · lockfile 路径（推荐）</div>
-      <label class="field"><span>lockfile</span><input id="lcuLockfilePath" placeholder="C:/Riot Games/Riot Client/Config/lockfile" autocomplete="off"></label>
+      <button type="button" id="lcuAutoDetect" class="btn primary wide">自动检测并连接</button>
+      <div class="footnote" id="lcuManualStatus">当前：自动发现</div>
+      <div class="field-label">或者粘贴一行</div>
+      <label class="field"><span>lockfile 整行 / 启动参数 / lockfile 路径</span><input id="lcuRawInput" placeholder="LeagueClient:1234:54321:token:https 或 --app-port=54321 --remoting-auth-token=..." autocomplete="off"></label>
+      <button type="button" id="lcuRawSave" class="btn ghost wide">解析并连接</button>
+      <div class="footnote">粘贴整行只在本次运行有效；想重启后免填，请在下面高级里填 lockfile 路径。</div>
+      <details class="lcu-advanced" id="lcuAdvanced">
+      <summary>高级：手动填端口 / token / lockfile 路径</summary>
+      <div class="lcu-advanced-body">
+      <div class="field-label">方式一 · lockfile 路径</div>
+      <label class="field"><span>lockfile</span><input id="lcuLockfilePath" placeholder="C:/.../lockfile" autocomplete="off"></label>
       <div class="field-label">方式二 · 端口 + remoting-auth-token</div>
       <div class="lcu-manual-row">
       <label class="field"><span>端口</span><input id="lcuManualPort" inputmode="numeric" placeholder="54321" autocomplete="off"></label>
       <label class="field"><span>Token</span><input id="lcuManualToken" type="password" placeholder="仅本次运行，不落盘" autocomplete="off"></label>
       </div>
-      <div class="footnote" id="lcuManualStatus">当前：自动发现</div>
       <div class="lcu-manual-actions">
       <button type="button" id="lcuManualSave" class="btn primary">保存并连接</button>
       <button type="button" id="lcuManualAuto" class="btn ghost">恢复自动发现</button>
       </div>
+      </div>
+      </details>
       </div>
       </details>
       <button type="button" id="refreshSources" class="btn ghost wide">重新探测数据源</button>

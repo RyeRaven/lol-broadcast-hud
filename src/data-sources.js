@@ -74,6 +74,31 @@ function manualLcuConnection(config) {
   if (Number.isInteger(port) && port > 0 && port < 65536) return { connection: null, reason: 'manual_token_missing' };
   return { connection: null, reason: 'manual_config_missing' };
 }
+// 解析用户粘贴的一行：lockfile 内容、启动参数，或 lockfile 路径/客户端目录。
+// 只返回端口和 token；token 是否落盘由调用方决定（当前策略：永不写配置文件）。
+function parseManualLcuInput(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text) return { error: 'empty_input' };
+  const args = parseRiotClientArgs(text);
+  if (args) return { port: args.port, token: args.password, lockfilePath: '' };
+  const parts = text.split(':');
+  if (parts.length >= 5) {
+    const port = Number(parts[2]);
+    const token = parts.slice(3, -1).join(':').trim();
+    if (Number.isInteger(port) && port > 0 && port < 65536 && token) return { port, token, lockfilePath: '' };
+  }
+  try {
+    if (fs.existsSync(text)) {
+      const stat = fs.statSync(text);
+      if (stat.isFile()) return { port: null, token: '', lockfilePath: text };
+      if (stat.isDirectory()) {
+        const candidate = require('path').join(text, 'lockfile');
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return { port: null, token: '', lockfilePath: candidate };
+      }
+    }
+  } catch {}
+  return { error: 'unrecognized_input' };
+}
 async function probeLcu(file) { const lock = readRiotLockfile(file); if (!lock) return { ok: false, source: 'lcu', reason: 'lockfile_not_found' }; try { const auth = Buffer.from(`riot:${lock.password}`).toString('base64'); const phase = await requestJson(`https://127.0.0.1:${lock.port}/lol-gameflow/v1/gameflow-phase`, { headers: { Authorization: `Basic ${auth}` } }); return { ok: true, source: 'lcu', phase, port: lock.port }; } catch (e) { return { ok: false, source: 'lcu', reason: e.message, port: lock.port }; } }
 function liveClientBase(input = process.env.LIVE_CLIENT_URL || 'https://127.0.0.1:2999') {
   if (input && typeof input === 'object') {
@@ -323,6 +348,7 @@ async function discoverLcuConnection(options = {}) {
   return result.connection;
 }
 module.exports.manualLcuConnection = manualLcuConnection;
+module.exports.parseManualLcuInput = parseManualLcuInput;
 module.exports.parseRiotClientArgs = parseRiotClientArgs;
 module.exports.connectionFromEnv = connectionFromEnv;
 module.exports.findClientCommandLine = findClientCommandLine;

@@ -142,6 +142,25 @@ test('友好 404、旧路径跳转、favicon 与诊断下载', async () => {
     assert.match(manualDiagnostics.body, /手动 token：已设置（不输出）/);
     assert.equal(manualDiagnostics.body.includes('manual-secret'), false);
 
+    const rawLine = await request(port, 'POST', '/api/lcu-config', { mode: 'manual', raw: 'LeagueClient:999:54321:raw-secret:https' });
+    assert.equal(rawLine.status, 200);
+    const rawConfig = JSON.parse(rawLine.body);
+    assert.equal(rawConfig.ok, true);
+    assert.equal(rawConfig.lcu.mode, 'manual');
+    assert.equal(rawConfig.lcu.port, 54321);
+    assert.equal(rawConfig.lcu.hasToken, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(rawConfig.lcu, 'token'), false);
+    assert.equal((await request(port, 'GET', '/api/state')).body.includes('raw-secret'), false);
+    assert.equal(fs.readFileSync(path.join(child.rbDataDir, 'data', 'config.json'), 'utf8').includes('raw-secret'), false);
+
+    const rawArgs = await request(port, 'POST', '/api/lcu-config', { mode: 'manual', raw: '--app-port=54323 --remoting-auth-token=raw-args-secret' });
+    assert.equal(rawArgs.status, 200);
+    assert.equal(JSON.parse(rawArgs.body).lcu.port, 54323);
+
+    const rawBad = await request(port, 'POST', '/api/lcu-config', { mode: 'manual', raw: 'not a lockfile line' });
+    assert.equal(rawBad.status, 400);
+    assert.equal(JSON.parse(rawBad.body).error, 'unrecognized_input');
+
     const invalidManual = await request(port, 'POST', '/api/lcu-config', { mode: 'manual' });
     assert.equal(invalidManual.status, 400);
     assert.equal(JSON.parse(invalidManual.body).error, 'manual_requires_lockfile_or_port');

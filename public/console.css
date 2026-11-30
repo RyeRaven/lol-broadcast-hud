@@ -130,11 +130,17 @@ html,body{
 
 /* ---------- 手动 LCU 连接 ---------- */
 .lcu-manual{margin-top:10px;border:1px solid rgba(84,122,153,.22);background:rgba(255,255,255,.015)}
-.lcu-manual summary{padding:8px 9px;font-size:10px;font-weight:700;letter-spacing:.4px;color:#9fb2c3;cursor:pointer;list-style:none}
-.lcu-manual summary::-webkit-details-marker{display:none}
-.lcu-manual summary::before{content:"▸";display:inline-block;width:14px;color:#5f7b8f}
-.lcu-manual[open] summary::before{content:"▾"}
+.lcu-manual > summary{padding:8px 9px;font-size:10px;font-weight:700;letter-spacing:.4px;color:#9fb2c3;cursor:pointer;list-style:none}
+.lcu-manual > summary::-webkit-details-marker{display:none}
+.lcu-manual > summary::before{content:"▸";display:inline-block;width:14px;color:#5f7b8f}
+.lcu-manual[open] > summary::before{content:"▾"}
 .lcu-manual-body{padding:0 9px 9px;border-top:1px solid rgba(84,122,153,.16)}
+.lcu-advanced{margin-top:10px;border-top:1px solid rgba(84,122,153,.16)}
+.lcu-advanced > summary{padding:8px 0 0;font-size:9px;font-weight:700;letter-spacing:.4px;color:#7f97aa;cursor:pointer;list-style:none}
+.lcu-advanced > summary::-webkit-details-marker{display:none}
+.lcu-advanced > summary::before{content:"▸";display:inline-block;width:14px;color:#5f7b8f}
+.lcu-advanced[open] > summary::before{content:"▾"}
+.lcu-advanced-body{padding-top:2px}
 .lcu-manual .field-label{margin-top:9px}
 .lcu-manual label.field{margin:6px 0;font-size:10px}
 .lcu-manual-row{display:grid;grid-template-columns:1fr 1.35fr;gap:7px}

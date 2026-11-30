@@ -6,7 +6,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { requestJson, probeLcu, probeLiveClient, fetchLcuJson, discoverLcuConnection, discoverLcuConnectionDetailed, manualLcuConnection, dataDragonUrl } = require('./data-sources');
+const { requestJson, probeLcu, probeLiveClient, fetchLcuJson, discoverLcuConnection, discoverLcuConnectionDetailed, manualLcuConnection, parseManualLcuInput, findClientCommandLine, parseRiotClientArgs, dataDragonUrl } = require('./data-sources');
 const { normalizeDraftSession } = require('./draft');
 const { loadChampionIndex } = require('./champions');
 const { DEFAULT_VERSION, CHAMPION_TABLE } = require('./assets');
@@ -1338,11 +1338,20 @@ const server = http.createServer((req,res)=>{
     if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'method_not_allowed' });
     readBody(req, res).then(body => {
       const source = body && typeof body === 'object' ? body : {};
-      const mode = source.mode === 'manual' ? 'manual' : 'auto';
-      const lockfilePath = String(source.lockfilePath == null ? '' : source.lockfilePath).trim();
-      const port = source.port == null || source.port === '' ? null : Number(source.port);
+      const raw = String(source.raw == null ? '' : source.raw).trim();
+      const mode = raw || source.mode === 'manual' ? 'manual' : 'auto';
+      let lockfilePath = String(source.lockfilePath == null ? '' : source.lockfilePath).trim();
+      let port = source.port == null || source.port === '' ? null : Number(source.port);
+      let tokenValue = Object.prototype.hasOwnProperty.call(source, 'token') ? String(source.token == null ? '' : source.token).trim() : undefined;
+      if (raw) {
+        const parsed = parseManualLcuInput(raw);
+        if (parsed.error) return json(res, 400, { ok: false, error: parsed.error });
+        lockfilePath = parsed.lockfilePath || '';
+        port = parsed.port == null ? null : parsed.port;
+        tokenValue = parsed.token || '';
+      }
       const current = getLcuConfig();
-      const token = Object.prototype.hasOwnProperty.call(source, 'token') ? String(source.token == null ? '' : source.token).trim() : '';
+      const token = tokenValue === undefined ? '' : tokenValue;
       if (mode === 'manual') {
         if (!lockfilePath && (!Number.isInteger(port) || port <= 0 || port > 65535)) {
           return json(res, 400, { ok: false, error: 'manual_requires_lockfile_or_port' });
@@ -1351,12 +1360,57 @@ const server = http.createServer((req,res)=>{
           return json(res, 400, { ok: false, error: 'manual_token_required' });
         }
       }
-      const saved = setLcuConfig({ mode, lockfilePath, port, ...(Object.prototype.hasOwnProperty.call(source, 'token') ? { token: source.token } : {}) });
+      const saved = setLcuConfig({ mode, lockfilePath, port, ...(tokenValue === undefined ? {} : { token: tokenValue }) });
       lcuConnections.invalidate();
       lastLcuDiscovery = null;
       broadcast();
       json(res, 200, { ok: true, lcu: saved });
     }).catch(error => json(res, 400, { ok: false, error: error.message }));
+    return;
+  }
+  if (url.pathname === '/api/lcu-detect') {
+    if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'method_not_allowed' });
+    (async () => {
+      const detail = await discoverLcuConnectionDetailed();
+      const trace = Array.isArray(detail.trace) ? detail.trace.slice() : [];
+      let connection = detail.connection || null;
+      let probe = connection ? await probeLcu(connection) : null;
+      if ((!probe || !probe.ok) && (!connection || connection.source !== 'startup_args')) {
+        let commandLine = '';
+        try { commandLine = await findClientCommandLine(); } catch {}
+        const alt = parseRiotClientArgs(commandLine);
+        trace.push({ step: '进程命令行重试', status: alt ? 'hit' : 'miss', detail: alt ? '--app-port=' + alt.port : '未读到启动参数' });
+        if (alt) {
+          const altProbe = await probeLcu(alt);
+          if (altProbe.ok) { connection = alt; probe = altProbe; }
+        }
+      }
+      lastLcuDiscovery = {
+        at: Date.now(),
+        trace,
+        connection: connection ? { port: connection.port, source: connection.source || 'auto' } : null
+      };
+      if (!connection) {
+        broadcast();
+        return json(res, 200, { ok: false, error: 'lcu_not_found', hint: '没有找到正在运行的 League 客户端：请先启动客户端（登录到大厅即可），再点一次。', trace });
+      }
+      if (!probe || !probe.ok) {
+        broadcast();
+        return json(res, 200, {
+          ok: false,
+          error: 'lcu_unreachable',
+          port: connection.port,
+          source: connection.source || 'auto',
+          reason: probe ? probe.reason : 'probe_failed',
+          hint: probe && probe.hint ? probe.hint : '端口有响应但连不上；客户端可能刚重启，等它进大厅后再点一次。',
+          trace
+        });
+      }
+      const saved = setLcuConfig({ mode: 'auto' });
+      lcuConnections.invalidate();
+      broadcast();
+      json(res, 200, { ok: true, port: connection.port, source: connection.source || 'auto', phase: probe.phase, lcu: saved, trace });
+    })().catch(error => { if (!res.headersSent) json(res, 500, { ok: false, error: error && error.message ? error.message : 'detect_failed' }); });
     return;
   }
   if (url.pathname === '/api/sources') {
@@ -1367,10 +1421,11 @@ const server = http.createServer((req,res)=>{
       if (!probe || typeof probe !== 'object') return probe;
       const info = lastLcuDiscovery || {};
       const trace = Array.isArray(info.trace) ? info.trace : [];
-      const firstMiss = trace.find(item => item && item.status !== 'hit');
+      const missSteps = trace.filter(item => item && item.status !== 'hit');
+      const lastMiss = missSteps.length ? missSteps[missSteps.length - 1] : null;
       return Object.assign({}, probe, {
         trace,
-        stage: probe.ok ? null : (firstMiss ? firstMiss.step : (trace.length ? null : '尚未执行连接发现')),
+        stage: probe.ok ? null : (lastMiss ? lastMiss.step : (trace.length ? null : '尚未执行连接发现')),
         discovery: probe.discovery || (info.connection && info.connection.source) || null,
         hint: probe.hint || ''
       });
@@ -1405,9 +1460,10 @@ const server = http.createServer((req,res)=>{
   if (url.pathname === '/api/diagnostics' && req.method === 'GET') {
     const info = lastLcuDiscovery || {};
     const trace = Array.isArray(info.trace) ? info.trace : [];
-    const firstMiss = trace.find(item => item && item.status !== 'hit');
+    const missSteps = trace.filter(item => item && item.status !== 'hit');
+    const lastMiss = missSteps.length ? missSteps[missSteps.length - 1] : null;
     const obsConfig = getObsConfig() || {};
-    buildDiagnostics({ port: PORT, state, dataDir, trace, stage: firstMiss ? firstMiss.step : null, obsUrl: obsConfig.url || '', lcuConfig: publicLcuConfig() })
+    buildDiagnostics({ port: PORT, state, dataDir, trace, stage: lastMiss ? lastMiss.step : null, obsUrl: obsConfig.url || '', lcuConfig: publicLcuConfig() })
       .then(text => {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment; filename="khada-jhin-diagnostics.txt"', 'Cache-Control': 'no-store' });
         res.end(text);
