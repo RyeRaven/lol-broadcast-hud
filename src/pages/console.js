@@ -2032,7 +2032,8 @@ function currentGameResult() {
     redKills = Number(state.red && state.red.score) || 0;
     duration = Number(state.gameTime) || 0;
   }
-  var winner = redKills > blueKills ? 'red' : 'blue';
+  var winner = pg && (pg.winSide || pg.winner);
+  if (winner !== 'blue' && winner !== 'red') winner = redKills > blueKills ? 'red' : 'blue';
   var mvp = state.mvp && state.mvp.name ? { name: state.mvp.name, team: state.mvp.team || winner } : null;
   return { winner: winner, blueKills: blueKills, redKills: redKills, duration: duration, mvp: mvp };
 }
@@ -2048,7 +2049,7 @@ function recordAndAdvance(mode) {
   return chain.then(function (data) {
     if (data && data.ok === false) throw new Error(data.error || '记录本局失败');
     // 收尾不受「已决出胜负 / 已收尾」限制：那正是要结束的时候（原来这里把 end 也拦了，形成死循环）。
-    if (mode !== 'end' && decided) return { decided: true };
+    if (mode !== 'end' && (decided || (data && data.series && data.series.decided))) return { decided: true };
     return postSeries(mode === 'end' ? 'end' : 'next');
   }).then(function (data) {
     if (data && data.decided) {

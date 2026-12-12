@@ -232,3 +232,16 @@ test('端到端：POST /api/replay-result 导入后 /api/state 赛后数据换�
     await stopRun(child);
   }
 });
+
+test('rofl maps herald, grubs and elder by side and preserves unknown counts', () => {
+  const stats = fixtureStats();
+  stats[0].RIFT_HERALD_KILLS = '1';
+  stats[1].HORDE_KILLS = '2';
+  stats[6].HORDE_KILLS = 1;
+  const pg = buildRoflPostGame(parseRoflResult(buildRofl({stats})));
+  assert.equal(pg.blue.heralds,1);
+  assert.equal(pg.red.heralds,0);
+  assert.equal(pg.blue.grubs,2);
+  assert.equal(pg.red.grubs,1);
+  assert.equal(pg.red.elder,null);
+});

@@ -1,6 +1,6 @@
 {
   "name": "khada-jhin",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "description": "Windows 本地 LoL 赛事导播 MVP：模拟数据、OBS Overlay 与控台",
   "author": "Khada Jhin Team",
@@ -37,6 +37,9 @@
       "public/**/*",
       "data/**/*",
       "!data/config.json",
+      "!data/series.json",
+      "!data/hud-*.json",
+      "!data/mock/**/*",
       "!data/*.tmp",
       "package.json",
       "README.md"

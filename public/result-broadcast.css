@@ -194,3 +194,9 @@
 .result-broadcast.rs-in .rs-columns { animation: rs-drop .55s ease .18s both; }
 .result-broadcast.rs-in .rs-footer { animation: rs-page-in .5s ease .4s both; }
 @keyframes rs-drop { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; transform: none; } }
+
+.rs-waiting { display: none; }
+.result-broadcast[data-empty="1"] > :not(.rs-waiting) { display: none; }
+.result-broadcast[data-empty="1"] > .rs-waiting,
+.rs-gold-note { display: grid; place-items: center; height: 100%; color: #c7bba8; font-size: 24px; }
+.result-broadcast[data-empty="1"] > .rs-waiting { position: absolute; inset: 0; font-size: 38px; }

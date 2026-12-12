@@ -311,12 +311,14 @@ var ICONS = {
   function csMarkup(player) {
     if (!player) return '—';
     if (hasNumber(player.csExact) && capUsable('csExact')) return String(num(player.csExact));
+    if (hasNumber(player.ocrCs)) return String(num(player.ocrCs));
     if (!capUsable('cs') || !hasNumber(player.cs)) return '—';
     // 只有 quantized 才加 ≈；estimated（回放 timeline 插值）按估算原值展示，不能借 ≈ 混同两种精度。
     return capPrecision('cs') === 'quantized' ? '≈' + num(player.cs) : String(num(player.cs));
   }
   function csTitle(player) {
     if (player && hasNumber(player.csExact) && capUsable('csExact')) return 'CS（协议流解码精确值）';
+    if (player && hasNumber(player.ocrCs)) return 'CS（原生面板 OCR）';
     if (capPrecision('cs') === 'estimated') return 'CS（估算值：回放 timeline 插值，不是精确补刀）';
     if (capPrecision('cs') === 'quantized') return 'CS（LCDA creepScore 量化值：向下取整到 10，不是精确补刀）';
     return 'CS';
@@ -1620,31 +1622,13 @@ var ICONS = {
     if (before === null || !introPlayed || !A.tweenNumber || Math.abs(before - value) < 1) { node.textContent = fmtGold(value); return; }
     A.tweenNumber(node, before, value, { duration: 650, decimals: 1, format: function (n) { return fmtGold(n); } });
   }
-  function positionGoldDiff() {
-    var node = byId('hb-gold-diff'); if (!node) return;
-    var row = node.closest('.hb-row1') || (node.parentElement && node.parentElement.closest('.hb-row1'));
-    if (!row) return;
-    var rowRect = row.getBoundingClientRect();
-    var lead = node.classList.contains('blue') ? byId('hb-gold-blue') : node.classList.contains('red') ? byId('hb-gold-red') : null;
-    var x;
-    if (lead) {
-      var r2 = lead.getBoundingClientRect();
-      x = r2.left + r2.width / 2 - rowRect.left;
-    } else {
-      x = rowRect.width / 2;
-    }
-    node.style.right = 'auto';
-    node.style.left = Math.round(x) + 'px';
-    node.style.transform = 'translateX(-50%)';
-  }
   function renderGoldDiff() {
     var node = byId('hb-gold-diff'); if (!node) return;
     var blue = goldOf(state, 'blue'); var red = goldOf(state, 'red');
     if (blue === null || red === null) { node.className = 'hb-gold-diff even'; setHtml(node, '<b>—</b>'); return; }
     var diff = blue - red;
     node.className = 'hb-gold-diff ' + (diff > 0 ? 'blue' : diff < 0 ? 'red' : 'even');
-    setHtml(node, '<b>' + fmtDiff(diff) + '</b>');
-    positionGoldDiff();
+    setHtml(node, '<b>' + fmtDiff(Math.abs(diff)) + '</b>');
   }
   // buff 盒×4（大龙/远古 × 蓝/红）：跟随归属队；类型固定槽，大龙内/远古外；单 buff 永占内侧。
   // 注记优先（state.baronBuff/elderBuff），缺注记时客户端从计数跳变推断。
@@ -1728,10 +1712,16 @@ var ICONS = {
   }
   // 小局比分 pips：?series=蓝:红 现场覆盖，否则读 state.series（转播台注入），缺省全空。
   function renderPips() {
-    var series = demoSeries || (state && state.series && typeof state.series === 'object' ? { blue: num(state.series.blue), red: num(state.series.red) } : null);
+    var live = state && state.series;
+    var active = live && live.status !== 'idle' && live.scores;
+    var settings = (config && config.series) || {};
+    var series = demoSeries || active || settings.records || live;
+    var need = demoSeries ? 3 : Math.ceil((num(active ? live.bestOf : settings.bestOf) || 3) / 2);
+    need = Math.max(1, Math.min(3, need));
     ['blue', 'red'].forEach(function (side) {
       var node = byId('hb-pips-' + side); if (!node) return;
-      var wins = series ? Math.max(0, Math.min(3, num(series[side]))) : 0;
+      var wins = series ? Math.max(0, Math.min(need, num(series[side]))) : 0;
+      if (node.childElementCount !== need) node.innerHTML = '<i></i>'.repeat(need);
       var slots = node.querySelectorAll('i');
       for (var i = 0; i < slots.length; i += 1) slots[i].classList.toggle('filled', i < wins);
     });
@@ -1840,7 +1830,7 @@ var ICONS = {
   function buildShell() {
     ROOT.innerHTML = '<div class="hb-loading" id="hb-loading">正在连接比赛数据…</div>' +
       '<header class="hb-top" id="hb-topbar">' +
-        '<span class="hb-demo-badge" id="hb-demo-badge" style="display:none;position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:80;padding:6px 14px;border:1px solid rgba(255,255,255,.35);border-radius:999px;background:rgba(8,12,22,.82);color:#fff;font:600 12px/1.2 sans-serif;letter-spacing:.12em;pointer-events:none;">DEMO · 等待比赛数据</span>' +
+        '<span class="hb-demo-badge" id="hb-demo-badge" style="display:none;position:absolute;top:94px;left:50%;transform:translateX(-50%);z-index:80;padding:6px 14px;border:1px solid rgba(255,255,255,.35);border-radius:999px;background:rgba(8,12,22,.82);color:#fff;font:600 12px/1.2 sans-serif;letter-spacing:.12em;pointer-events:none;">DEMO · 等待比赛数据</span>' +
         '<div class="hb-timerboxes hb-left-boxes">' +
           '<div class="hb-timerbox" id="hb-timer-phase"><i id="hb-timer-phase-icon">' + SIGIL('grub') + '</i><em id="hb-timer-phase-value">—</em></div>' +
           '<div class="hb-timerbox" id="hb-timer-dragon"><i id="hb-timer-dragon-icon">' + SIGIL('dragon') + '</i><em id="hb-timer-dragon-value">—</em></div>' +

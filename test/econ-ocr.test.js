@@ -42,6 +42,10 @@ test('econ-ocr：合法包被接受，totalGold 归一化为整数，confidence 
 test('econ-ocr：非法 side / rowIndex / totalGold / confidence 整包拒绝，且不产生任何状态', () => {
   const cases = [
     [{ side: 'blue', rowIndex: 0 }, /totalGold/], // 缺 totalGold 也是非法
+    ...[null, false, '', '  ', []].flatMap(value => [
+      [{ side: 'blue', rowIndex: 0, totalGold: value }, /totalGold/],
+      [{ side: 'blue', rowIndex: value, totalGold: 100 }, /rowIndex/]
+    ]),
     [{ side: 'green', rowIndex: 0, totalGold: 100 }, /side/],
     [{ side: 'blue', rowIndex: 5, totalGold: 100 }, /rowIndex/],
     [{ side: 'blue', rowIndex: 1.5, totalGold: 100 }, /rowIndex/],
@@ -455,4 +459,45 @@ test('econ-ocr：协议流失效时 OCR 保持期内的 totalGold 不被清掉�
   }, 12000);
   assert.equal(expired.econOcr.active, false);
   assert.equal(expired.capability.fields.totalGold.available, false, '过期后契约必须降回 unavailable');
+});
+
+test('OCR CS independent from gold, validates rows, expires and falls back on disagreement', () => {
+  let clock = 0;
+  const store = createEconOcrStore({now:()=>clock});
+  const row = {side:'blue',rowIndex:1,cs:127,confidence:0.88};
+  const parse = csRows => normalizeEconOcrPayload({rows:[],csRows});
+  for (const cs of [null, -1, 10000, 1.5, false]) assert.equal(parse([{...row,cs}]).ok,false);
+  assert.equal(parse([row,row]).ok,false);
+  const data = parse([row]);
+  const players = [{team:'blue',cs:30},{team:'blue',cs:120}];
+  const snap = store.commit(data.rows,data.csRows);
+  assert.equal(snap.active,false);
+  applyEconOcrToPlayers(players,snap.rows,snap.csRows);
+  assert.equal(players[1].ocrCs,127);
+  assert.equal(players[0].ocrCs,null);
+  players[1].cs=130;
+  applyEconOcrToPlayers(players,[],snap.csRows);
+  assert.equal(players[1].ocrCs,null);
+  assert.equal(players[1].cs,130);
+  clock=3000;
+  assert.equal(store.snapshot().csRows.length,0);
+});
+
+test('single gold outlier does not replace the last fresh value or refresh its TTL',()=>{
+  let clock=0;
+  const store=createEconOcrStore({now:()=>clock});
+  const put=totalGold=>store.commit([{side:'blue',rowIndex:0,totalGold}]).rows[0].totalGold;
+  assert.equal(put(1234),1234);
+  clock=1000;
+  assert.equal(put(9234),1234);
+  clock=2000;
+  assert.equal(put(1240),1240);
+  clock=3000;
+  assert.equal(put(240),1240);
+  clock=4000;
+  assert.equal(put(250),250);
+  clock=9500;
+  assert.equal(put(9000),250);
+  clock=10100;
+  assert.equal(store.snapshot().rows.length,0);
 });

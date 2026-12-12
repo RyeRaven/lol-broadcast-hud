@@ -457,12 +457,13 @@ const PAGE_SCRIPT = String.raw`(function () {
     renderPips();
   }
 
-  // 系列赛胜场格：config.series.bestOf 决定格数，records.blue/red 决定已胜数
   function renderPips() {
     var series = (cfg().series || {});
-    var bestOf = num(series.bestOf);
+    var live = state && state.series;
+    var active = live && live.status !== 'idle' && live.scores;
+    var bestOf = num(active ? live.bestOf : series.bestOf);
     var need = Math.max(1, Math.ceil((bestOf > 0 ? bestOf : 3) / 2));
-    var rec = series.records || {};
+    var rec = active || series.records || {};
     var blueWins = Math.max(0, Math.min(need, num(rec.blue)));
     var redWins = Math.max(0, Math.min(need, num(rec.red)));
     function row(wins, cls) {

@@ -187,10 +187,10 @@ function stripTag(name) { return String(name || '').replace(/#.*$/, '').trim(); 
 
 // Live Client Data 的事件容器在不同版本里可能是 events.Events、events 数组或缺失。
 function readEvents(payload) {
-  if (!payload || typeof payload !== 'object') return [];
-  if (Array.isArray(payload.events)) return payload.events.filter(Boolean);
-  if (payload.events && Array.isArray(payload.events.Events)) return payload.events.Events.filter(Boolean);
-  return [];
+  const entries = Array.isArray(payload?.events) ? payload.events : payload?.events?.Events;
+  const time = payload?.gameData?.gameTime;
+  return Array.isArray(entries) ? entries.filter(event => event &&
+    !(Number.isFinite(time) && Number(event.EventTime) > time + 0.5)) : [];
 }
 
 // 极地大乱斗没有 ban 阶段、也没有分路（position 常为 Invalid），按模式/地图识别后不伪造分路。
@@ -412,10 +412,11 @@ function accumulateObjectives(ledger, events, sideByChampion) {
         Array.isArray(event.AssistingUnitNames) ? event.AssistingUnitNames : null
       ]);
     if (ledger.seen.has(key)) continue;
-    ledger.seen.add(key);
     let side = sideOfKiller(event.KillerName);
     if (!side && event.EventName === 'TurretKilled') side = sideFromTurretName(event.TurretKilled);
-    if (side) ledger.totals[side][bucket] += 1;
+    if (!side) continue; // A later delivery can resolve a garbled killer name.
+    ledger.seen.add(key);
+    ledger.totals[side][bucket] += 1;
     // 元素龙类型随击杀事件记录，HUD 按类型渲染对应元素 sigil（LCU DragonKill 事件自带 DragonType）。
     if (side && bucket === 'dragons' && event.DragonType) ledger.totals[side].dragonTypes.push(String(event.DragonType));
   }
@@ -445,6 +446,11 @@ function normalizeLiveState(payload, options = {}) {
     }
   }
   const events = readEvents(payload);
+  const ledger = options.objectiveLedger;
+  if (ledger && Number.isFinite(gameData.gameTime)) {
+    if (gameData.gameTime + 0.5 < ledger.lastTime) Object.assign(ledger, createObjectiveLedger());
+    ledger.lastTime = gameData.gameTime;
+  }
   // 传入 ledger（main.js 跨轮询持有、新局重置）就走增量累计；不传保持旧的窗口全量计数（测试兼容）。
   const objectives = options.objectiveLedger
     ? accumulateObjectives(options.objectiveLedger, events, sideByChampion)
@@ -494,7 +500,8 @@ function normalizeLiveState(payload, options = {}) {
     }
     : { active: false, updatedAt: null, stale: false };
   const econOcrRows = Array.isArray(options.econOcr && options.econOcr.rows) ? options.econOcr.rows : [];
-  if (econOcr.active && econOcrRows.length) applyEconOcrToPlayers(players, econOcrRows);
+  const csRows = Array.isArray(options.econOcr?.csRows) ? options.econOcr.csRows : [];
+  if (econOcr.active || csRows.length) applyEconOcrToPlayers(players, econOcr.active ? econOcrRows : [], csRows);
   const capabilityMode = MODES.includes(options.mode) ? options.mode : 'live-spectate';
   // pixelBars 可用时把 hpPercent/resourcePercent 从 unavailable 升为 estimated(source='pixel-bars')；
   // 不可用时保持 unavailable，HUD 会画显式占位（见 src/data-capability.js）。

@@ -286,6 +286,9 @@ test('t20：HUD 按契约渲染 —— quantized 带 ≈、unavailable 画占位
   };
   // 实时观战契约：cs 量化、金币不可用、生命条不可用。
   hud.setState({ mode: 'live', players: [player], blue: {}, red: {}, capability: buildCapabilityMatrix('live-spectate', { liveClient: true, gameflowPhase: 'InProgress' }) });
+  assert.equal(hud.csMarkup({...player, cs:140, ocrCs:147}), '147');
+  assert.equal(hud.csMarkup({...player, cs:140, ocrCs:null}), '≈140');
+  assert.equal(hud.csMarkup({...player, cs:0, ocrCs:0}), '0');
   assert.equal(hud.csMarkup(player), '≈142', 'quantized 的 CS 必须带 ≈，不能裸数字');
   assert.equal(hud.capUsable('cs'), true);
   assert.equal(hud.capUsable('totalGold'), false);

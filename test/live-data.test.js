@@ -251,3 +251,17 @@ test('t39：只发 xp exact 时 csExact/gold 保持 unavailable，xpProgress 升
 });
 
 
+
+test('objective ledger rewinds, ignores future events and retries unresolved kills', () => {
+  const objectiveLedger = createObjectiveLedger();
+  const dragon = { EventID: 1, EventName: 'DragonKill', EventTime: 610, KillerName: 'A', DragonType: 'Fire' };
+  const at = (gameTime, events) => normalizeLiveState({
+    gameData: { gameTime }, allPlayers: [{ summonerName: 'A', team: 'ORDER' }], events: { Events: events }
+  }, { objectiveLedger }).blue.dragons;
+  assert.equal(at(812,[dragon]),1);
+  assert.equal(at(50,[dragon]),0);
+  assert.equal(at(620,[{...dragon,KillerName:'unknown'}]),0);
+  assert.equal(at(621,[dragon]),1);
+  assert.equal(at(622,[dragon]),1);
+  assert.equal(at(10,[]),0);
+});

@@ -10,7 +10,7 @@ const { requestJson, probeLcu, probeLiveClient, fetchLcuJson, discoverLcuConnect
 const { normalizeDraftSession } = require('./draft');
 const { loadChampionIndex } = require('./champions');
 const { DEFAULT_VERSION, CHAMPION_TABLE } = require('./assets');
-const { normalizeLiveState, loadItemIndex, createLcuConnectionManager, createLiveClientWatchdog, createObjectiveLedger } = require('./live-data');
+const { normalizeLiveState, readEvents, loadItemIndex, createLcuConnectionManager, createLiveClientWatchdog, createObjectiveLedger } = require('./live-data');
 const { applyPixelBarsAvailability, applyProtocolAvailability, applyEconOcrAvailability } = require('./data-capability');
 const { buildTimeline, latestTimeline } = require('./timeline');
 const { buildHighlights, latestHighlights, handleHighlightsApi, MAX_HIGHLIGHTS } = require('./highlights');
@@ -80,24 +80,32 @@ async function handleReplayResultApi(req, res, url, { json, broadcast }) {
   try { roflPostGame = buildRoflPostGame(parsed); }
   catch (error) { json(res, 400, { error: error.code || 'invalid_replay' }); return; }
   const prev = state.postGame;
+  const gameId = url.searchParams.get('gameId') || null;
+  const sameGame = state.mode === 'live' && gameId && prev?.gameId && String(prev.gameId) === gameId;
+  // Unknown identity cannot establish that BP, OCR or MVP belong to this file.
+  if (!sameGame) {
+    resetLiveGameData();
+    resetDraftState();
+    state.live.draft = { source: 'lcu', parsed: false, actions: 0 };
+  }
+  state.mode = 'live';
+  state.phase = 'post_game';
   state.postGame = {
-    ...roflPostGame,
-    gameId: url.searchParams.get('gameId') || (prev && prev.gameId) || null,
-    gameMode: (prev && prev.gameMode) || '',
-    capturedAt: (prev && prev.capturedAt) || Date.now()
+    ...roflPostGame, gameId,
+    gameMode: sameGame ? prev.gameMode || '' : '',
+    capturedAt: Date.now()
   };
   state.replayResult = { at: Date.now(), gameVersion: parsed.gameVersion, gameLengthMs: parsed.gameLengthMs, winSide: roflPostGame.winSide, players: roflPostGame.players.length };
   // 与 EOG / 冻结路径同构：赛后页与 HUD 顶栏聚合数一起换成回放真值。
   state.players = roflPostGame.players;
   state.gameTime = Math.floor(roflPostGame.gameLength) || state.gameTime;
   for (const side of ['blue', 'red']) {
-    for (const key of ['score', 'towers', 'dragons', 'barons']) state[side][key] = roflPostGame[side][key];
+    Object.assign(state[side], roflPostGame[side]);
+    state[side].gold = roflPostGame.teams[side].players.reduce((sum,p) => sum + p.gold, 0);
   }
   // 经济差曲线补真值：先清掉上一局残留，再用赛中 OCR 记录兜底填充（观战位 LCU 战报 404），
   // 最后按 gameId 拉 LCU timeline（局后 ~30 分钟窗口才可读），成功时覆盖 OCR 兜底版。
-  state.goldTimeline = null;
-  state.goldPlayers = null;
-  attachRecordedGoldTimeline();
+  if (sameGame) attachRecordedGoldTimeline();
   void fetchGoldTimeline(state.postGame.gameId);
   broadcast();
   json(res, 200, { ok: true, winSide: roflPostGame.winSide, players: roflPostGame.players.length, gameVersion: parsed.gameVersion });
@@ -247,10 +255,12 @@ function rosterByParticipantId(postGame) {
 // 拉取失败或数据缺失时保持 null，赛后页自动回退演示曲线，不阻塞结算窗口。
 async function fetchGoldTimeline(gameId) {
   if (!gameId) return;
+  const owner = state.postGame;
   try {
     const connection = await getLcuConnection();
     if (!connection) return;
     const timeline = await fetchLcuJson(connection, '/lol-match-history/v1/game-timelines/' + gameId);
+    if (state.postGame !== owner) return;
     const parsed = parseTimelineGold(timeline);
     if (parsed && parsed.length) {
       state.goldTimeline = parsed;
@@ -307,8 +317,32 @@ function resetDraftState() {
 // live 模式在真实数据到达前保持空选手/空比分；上一局的 Live Client 玩家不能带进下一局。
 // 目标事件账本跟着新局重置：LCDA events 是滚动窗口，龙/塔计数必须跨轮询增量累计（见 live-data.js）。
 let objectiveLedger = createObjectiveLedger();
-function resetLiveGameData() {
+function resetLiveReadings() {
+  econOcrStore.clear();
+  pixelBars.clear();
+  protocolFeed.clear();
   objectiveLedger = createObjectiveLedger();
+  liveClientWatchdog.reset();
+  for (const key of ['pixelBars','econOcr','protocolFeed']) {
+    state[key] = { active: false, updatedAt: null, stale: false };
+  }
+  state.protocolDecode = false;
+  state.capability = null;
+}
+
+function resetLiveGameData() {
+  resetLiveReadings();
+  frozenSnapshot = null;
+  lcdaEventSeen.clear();
+  state.gameTime = 0;
+  state.postGame = null;
+  state.replayResult = null;
+  state.mvp = null;
+  state.goldTimeline = null;
+  state.goldPlayers = null;
+  state.timeline = [];
+  state.highlights = [];
+  state.nextDragonType = state.nextDragonSpawnAt = state.baronBuff = state.elderBuff = null;
   // 经济曲线记录跟着新局清空（写一条 reset 标记方便调试日志分段）。
   econCurveSamples = [];
   econCurveRoster = null;
@@ -318,10 +352,10 @@ function resetLiveGameData() {
   state.players = [];
   state.goldEstimated = false;
   state.goldSource = 'mock';
-  if (state.live && state.live.game) state.live.game = { ...state.live.game, players: 0 };
+  if (state.live && state.live.game) state.live.game = { source: 'live_client', parsed: false, players: 0, gameId: null };
   for (const side of ['blue', 'red']) {
     if (!state[side] || typeof state[side] !== 'object') state[side] = {};
-    Object.assign(state[side], { score: 0, gold: null, towers: 0, dragons: 0, barons: 0, heralds: 0, grubs: 0 });
+    Object.assign(state[side], { score: 0, gold: null, towers: 0, dragons: 0, barons: 0, heralds: 0, grubs: 0, dragonTypes: [], elder: null });
   }
 }
 function applyDraftSession(session) {
@@ -463,7 +497,22 @@ function logLcdaEvents(payload) {
 async function pollLiveClient() {
   try {
     const payload = await requestJson(LIVE_CLIENT_URL + '/liveclientdata/allgamedata', { timeout: 1200 });
+    const time = payload?.gameData?.gameTime;
+    const incomingId = payload?.gameData?.gameId || payload?.gameId;
+    const locked = state.phase === 'post_game' && state.postGame;
+    const previousId = locked ? locked.gameId : frozenSnapshot?.gameId;
+    const changed = previousId && incomingId && String(previousId) !== String(incomingId);
+    if (Array.isArray(payload?.allPlayers) && payload.allPlayers.length) {
+      if (changed || (locked && Number.isFinite(time) && time + 60 < locked.gameLength)) {
+        resetLiveGameData();
+        resetDraftState();
+      } else if (!locked && Number.isFinite(time) && time + 0.5 < frozenSnapshot?.gameTime) {
+        resetLiveReadings();
+        econCurveSamples = econCurveSamples.filter(sample => sample.t <= time);
+      }
+    }
     logLcdaEvents(payload);
+    const currentPayload = { ...payload, events: { Events: readEvents(payload) } };
     // 像素读条与 Live Client Data 是两个独立数据源：这里把「这一轮还有效的 bar」一起交给归一化，
     // 由它按 (team, 行序) 回填 hpPercent/resourcePercent；过期读数在 store 里就已经被过滤掉。
     const live = normalizeLiveState(payload, {
@@ -482,29 +531,11 @@ async function pollLiveClient() {
       }
     });
     if (!live) throw new Error('实时对局数据为空');
-    state.timeline = latestTimeline(buildTimeline(payload), 50);
-    state.highlights = latestHighlights(buildHighlights(payload), MAX_HIGHLIGHTS);
+    state.timeline = latestTimeline(buildTimeline(currentPayload), 50);
+    state.highlights = latestHighlights(buildHighlights(currentPayload), MAX_HIGHLIGHTS);
     liveClientWatchdog.success(live.gameTime);
-    // 赛后阶段以 state.postGame（EOG/冻结快照）为准，:2999 还没断时不要用它覆盖赛后数据。
-    // 但 post_game 锁必须能被「新对局信号」自动解除：观战机上 LCU gameflow 探测不可用（lockfile 读不到），
-    // 若只靠 LCU 晋级，下一局会永远卡在上一局的赛后快照上。新局判据（任一命中即解锁）：
-    //   1) gameId 变了（LCDA 报出的对局 id 与赛后快照不同）；
-    //   2) gameTime 明显回退（新局从 0 开始计时，比快照 gameLength 小 60s 以上）。
-    let lockedPostGame = state.phase === 'post_game' && !!state.postGame;
-    if (lockedPostGame) {
-      const prevId = state.postGame.gameId;
-      const nextId = live.gameId;
-      const newGameById = prevId != null && nextId != null && String(prevId) !== '' && String(nextId) !== '' && String(prevId) !== String(nextId);
-      const snapshotLength = Number(state.postGame.gameLength);
-      const newGameByTime = Number.isFinite(snapshotLength) && Number.isFinite(Number(live.gameTime)) && Number(live.gameTime) + 60 < snapshotLength;
-      if (newGameById || newGameByTime) {
-        state.postGame = null;
-        frozenSnapshot = null;
-        resetLiveGameData();
-        lockedPostGame = false;
-      }
-    }
-    if (!lockedPostGame) {
+    // New-game detection must happen before normalization, while the old caches can still be discarded.
+    if (!(state.phase === 'post_game' && state.postGame)) {
       state.mode = 'live';
       state.phase = 'in_game';
       state.gameTime = Math.floor(live.gameTime);
@@ -686,6 +717,9 @@ function refreshEconOcr() {
   const snapshot = econOcrStore.snapshot();
   const active = snapshot.active === true;
   state.econOcr = { active, updatedAt: snapshot.updatedAt, stale: snapshot.stale === true };
+  if (state.mode === 'live' && state.phase === 'in_game') {
+    applyEconOcrToPlayers(state.players, snapshot.rows, snapshot.csRows);
+  }
   if (active) return;
   state.capability = applyEconOcrAvailability(state.capability, false);
   for (const player of Array.isArray(state.players) ? state.players : []) {
@@ -728,8 +762,8 @@ function onEconOcrUpdate(snapshot) {
   state.econOcr = { active: snapshot.active === true, updatedAt: snapshot.updatedAt, stale: snapshot.stale === true };
   state.capability = applyEconOcrAvailability(state.capability, snapshot.active === true);
   // 只在实盘把真值写进玩家；mock 演示模式不许把真实读数混进演示数据。
-  if (state.mode === 'live') applyEconOcrToPlayers(state.players, snapshot.rows);
-  recordEconCurveSample();
+  if (state.mode === 'live' && state.phase === 'in_game') applyEconOcrToPlayers(state.players, snapshot.rows, snapshot.csRows);
+  if (snapshot.active) recordEconCurveSample();
   const now = Date.now();
   if (now - lastEconBroadcastAt < 250) return;
   lastEconBroadcastAt = now;
@@ -946,6 +980,7 @@ function applyDemoScene(scene, previousStage) {
 // 进入模拟模式：读模拟专用配置 → 重建剧本 → 归零模拟系列赛 → 从等待开始演。
 // 真实系列赛与真实配置全程只读不写。
 function startMockSession() {
+  resetLiveGameData();
   state.mode = 'mock';
   applyMockScript();
   state.demo = { playing: true, speed: (state.demo && state.demo.speed) || 1, elapsed: 0, stage: 'lobby', progress: 0 };

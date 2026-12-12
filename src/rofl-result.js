@@ -65,6 +65,15 @@ function teamSum(rows, key) {
   return rows.reduce((total, row) => total + num(row[key]), 0);
 }
 
+function optionalTeamSum(rows, key) {
+  const valid = rows.length === 5 && rows.every(row => {
+    const value = row[key];
+    return (typeof value === 'number' || (typeof value === 'string' && value.trim())) &&
+      Number.isInteger(Number(value)) && Number(value) >= 0;
+  });
+  return valid ? teamSum(rows, key) : null;
+}
+
 function buildRoflPostGame(parsed) {
   const blueRows = playerRows(parsed.stats, 'blue');
   const redRows = playerRows(parsed.stats, 'red');
@@ -117,6 +126,9 @@ function buildRoflPostGame(parsed) {
       inhibitors: inhibLostConst != null ? inhibLostConst : teamSum(rows, 'BARRACKS_KILLED'),
       dragons: teamSum(rows, 'DRAGON_KILLS'),
       barons: teamSum(rows, 'BARON_KILLS'),
+      heralds: optionalTeamSum(rows, 'RIFT_HERALD_KILLS'),
+      grubs: optionalTeamSum(rows, 'HORDE_KILLS'),
+      elder: optionalTeamSum(rows, 'ELDER_DRAGON_KILLS'),
       players: players.filter(p => p.team === side)
     };
   }
@@ -155,8 +167,10 @@ function buildRoflPostGame(parsed) {
     isWin: winSide ? winSide === 'blue' : false,
     teams,
     players,
-    blue: { score: sideScore('blue'), towers: teams.blue.towers, dragons: teams.blue.dragons, barons: teams.blue.barons },
-    red: { score: sideScore('red'), towers: teams.red.towers, dragons: teams.red.dragons, barons: teams.red.barons }
+    blue: { score: sideScore('blue'), towers: teams.blue.towers, dragons: teams.blue.dragons, barons: teams.blue.barons,
+      heralds: teams.blue.heralds, grubs: teams.blue.grubs, elder: teams.blue.elder },
+    red: { score: sideScore('red'), towers: teams.red.towers, dragons: teams.red.dragons, barons: teams.red.barons,
+      heralds: teams.red.heralds, grubs: teams.red.grubs, elder: teams.red.elder }
   };
 }
 

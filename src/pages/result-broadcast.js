@@ -242,7 +242,7 @@ const RESULT_SCRIPT = String.raw`(function () {
   function currentPostGame() {
     var actual = state && state.postGame;
     if (actual && typeof actual === 'object') return actual;
-    return demoPostGame();
+    return state && state.mode === 'mock' ? demoPostGame() : null;
   }
   function demoPostGame() {
     return {
@@ -301,6 +301,12 @@ const RESULT_SCRIPT = String.raw`(function () {
     var anyCount = out.kills || out.towers || out.dragons || out.barons || out.heralds || out.grubs || out.elder;
     var pg = null;
     try { pg = currentPostGame(); } catch (e) { pg = null; }
+    if (pg && pg.source === 'rofl') {
+      var stats = pg[side] || {};
+      ['heralds', 'grubs', 'elder'].forEach(function (key) {
+        out[key] = stats[key] == null ? '—' : num(stats[key]);
+      });
+    }
     if (!anyCount && pg && pg.demo && DEMO_OBJECTIVES[side]) return DEMO_OBJECTIVES[side];
     return out;
   }
@@ -314,6 +320,7 @@ const RESULT_SCRIPT = String.raw`(function () {
       list = draft && Array.isArray(draft[side === 'red' ? 'redBans' : 'blueBans']) ? draft[side === 'red' ? 'redBans' : 'blueBans'] : [];
     }
     if (list.length) return list.slice(0, 5);
+    if (!state || state.mode !== 'mock') return [];
     return (side === 'red' ? DEMO_BANS.slice(5) : DEMO_BANS.slice(0, 5));
   }
 
@@ -425,6 +432,13 @@ const RESULT_SCRIPT = String.raw`(function () {
       var d = winner === 'blue' ? num(pt.blue) - num(pt.red) : num(pt.red) - num(pt.blue);
       return { t: num(pt.t), d: d };
     });
+    if (diffs.length < 2) {
+      var point = diffs[0];
+      var note = point ? point.t + ' 分钟 · ' + (winner === 'blue' ? '蓝方' : '红方') +
+        '经济差 ' + (point.d > 0 ? '+' : '') + formatComma(point.d) : '暂无本局经济记录';
+      setIfChanged('rs-goldchart', '<div class="rs-gold-note">' + esc(note) + '</div>');
+      return;
+    }
     var maxAbs = 1;
     var maxVal = 0;
     var minVal = 0;
@@ -482,16 +496,21 @@ const RESULT_SCRIPT = String.raw`(function () {
   function renderAll(next) {
     if (next && typeof next === 'object') state = next;
     var pg = currentPostGame();
+    ROOT.dataset.empty = pg ? '0' : '1';
+    if (!pg) {
+      ROOT.dataset.demo = '0';
+      return;
+    }
     var players = buildPlayers(pg);
     var info = resolveResult(pg);
     ROOT.dataset.winner = info.winner;
     ROOT.dataset.result = info.result.toLowerCase();
-    ROOT.dataset.demo = pg.demo ? '1' : '0';
+    ROOT.dataset.demo = state.mode === 'mock' ? '1' : '0';
     renderTopbar(pg, players, info);
     renderBanner();
     renderTable(players, info);
     renderDamage(players);
-    var tl = state && Array.isArray(state.goldTimeline) && state.goldTimeline.length ? state.goldTimeline : demoGoldTimeline();
+    var tl = state && Array.isArray(state.goldTimeline) && state.goldTimeline.length ? state.goldTimeline : (state.mode === 'mock' ? demoGoldTimeline() : []);
     renderGoldChart(tl, info);
     renderFooter();
   }
@@ -543,7 +562,8 @@ const RESULT_SCRIPT = String.raw`(function () {
 })();`;
 
 const RESULT_BODY = [
-  '<main id="result-broadcast" class="result-broadcast rs" data-winner="blue" data-result="victory" data-demo="0">',
+  '<main id="result-broadcast" class="result-broadcast rs" data-empty="1" data-winner="blue" data-result="victory" data-demo="0">',
+  '<div class="rs-waiting">等待本局赛后数据</div>',
   '<div class="rb-bg" aria-hidden="true"><span class="rb-beam b1"></span><span class="rb-beam b2"></span></div>',
   '<header class="rs-topbar">',
     '<div class="rs-teamside left"><span class="rs-seed" id="rs-seed-blue">BLUE SIDE</span><b class="rs-tname" id="rs-name-blue">BLUE</b></div>',

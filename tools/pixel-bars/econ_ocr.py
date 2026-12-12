@@ -122,20 +122,15 @@ def classify(mask_crop):
     if nrm is None:
         return None, 0.0, 0.0
     tm, tl = templates()
-    best_lab, best_s, second = None, 0.0, 0.0
-    for i in range(tm.shape[0]):
-        inter = np.logical_and(nrm, tm[i]).sum()
-        union = np.logical_or(nrm, tm[i]).sum()
-        s = inter / union if union else 0.0
-        if s > best_s:
-            if best_lab is not None and tl[i] != best_lab:
-                second = max(second, best_s)
-            else:
-                second = max(second, second)
-            best_s, best_lab = s, tl[i]
-        elif best_lab is not None and tl[i] != best_lab:
-            second = max(second, s)
-    return best_lab, best_s, second
+    # 同批计算全部模板，次高分排除与最优模板相同的标签。
+    inter = np.count_nonzero(tm & nrm, axis=(1, 2))
+    union = np.count_nonzero(tm | nrm, axis=(1, 2))
+    scores = inter / union
+    best = int(scores.argmax())
+    if not scores[best]:
+        return None, 0.0, 0.0
+    second = max((s for s, label in zip(scores, tl) if label != tl[best]), default=0.0)
+    return tl[best], float(scores[best]), float(second)
 
 
 def loocv():
@@ -236,22 +231,194 @@ def scan_cell(glyphs, mask):
             "y0": glyphs[0][1], "y1": max(b[3] for b in glyphs)}, "ok"
 
 
-def parse_frame(a):
-    """一帧 RGB → rows:[{side,rowIndex,totalGold,confidence}]。无可信面板返回 []。"""
+def assign_rows(found, height, grid=None, now=None):
+    """双侧共用同一组行位。缺读时保留空位，禁止向上补齐。"""
+    now = time.monotonic() if now is None else now
+    tolerance = max(2, round(height * 0.005))
+    bands = []
+    for y in sorted(r["y0"] for r in found):
+        if not bands or y - bands[-1][0] > tolerance:
+            bands.append([])
+        bands[-1].append(y)
+    centers = [sum(b) / len(b) for b in bands]
+    valid = False
+    if len(centers) == 5:
+        pitch = (centers[-1] - centers[0]) / 4
+        valid = (height * 0.02 <= pitch <= height * 0.07 and
+                 all(abs(y - centers[0] - i * pitch) <= tolerance
+                     for i, y in enumerate(centers)))
+    if valid:
+        if grid is not None:
+            grid.update(height=height, centers=centers, at=now)
+    elif len(centers) < 5 and grid and grid["height"] == height and 0 <= now - grid["at"] <= 6:
+        centers = grid["centers"]
+    else:
+        return []
+
+    slots = {}
+    for hit in found:
+        for i, center in enumerate(centers):
+            if abs(hit["y0"] - center) <= tolerance:
+                slots.setdefault((hit["side"], i), []).append(hit)
+                break
+    return [{"side": side, "rowIndex": i, "totalGold": hits[0]["total"],
+             "confidence": round(float(hits[0]["conf"]), 3)}
+            for (side, i), hits in sorted(slots.items()) if len(hits) == 1]
+
+
+_soft_bank = None
+
+
+def soft_digit(gray):
+    """Compare anti-aliased strokes with the existing digit bank by normalized correlation."""
+    global _soft_bank
+    def unit(a):
+        values = np.asarray(Image.fromarray(a.astype(np.float32)).resize((10,16),Image.BILINEAR)).ravel()
+        values = values - values.mean()
+        return values / max(float(np.linalg.norm(values)), 1e-6)
+    if _soft_bank is None:
+        masks, labels = templates()
+        pairs = [(unit(m[:,m.any(axis=0)]),label) for m,label in zip(masks, labels) if label.isdigit()]
+        _soft_bank = np.stack([x for x,_ in pairs]), [l for _,l in pairs]
+    tm, labs = _soft_bank
+    scores = tm @ unit(gray)
+    idx = int(scores.argmax())
+    label = labs[idx]
+    rival = max(s for s,l in zip(scores,labs) if l!=label)
+    if scores[idx] < .44 or scores[idx]-rival < .055:
+        return None
+    return label, float(scores[idx])
+
+
+def soft_gold(boxes, mask, rgb):
+    # Brackets isolate the cumulative amount. Reject merged or missing digits.
+    if not 4 <= len(boxes) <= 14:
+        return None
+    heights = [d-b for l,b,r,d in boxes]
+    left = max(range(1,len(boxes)-2),key=lambda j:heights[j])
+    for i,label in [(left,'('),(-1,')')]:
+        l,b,r,d = boxes[i]
+        if classify(mask[b:d,l:r])[0]!=label:
+            return None
+    digits, quality = '', []
+    for i,(l,b,r,d) in enumerate(boxes):
+        if i in (left,len(boxes)-1):
+            continue
+        if heights[i]>=min(heights[left],heights[-1]) or not .24 <= (r-l)/(d-b) <= .85:
+            return None
+        hit = soft_digit(rgb[b:d,l:r].min(axis=2))
+        if hit is None:
+            return None
+        digits += hit[0]
+        quality.append(hit[1])
+    cur, total = int(digits[:left]), int(digits[left:])
+    if total>MAX_GOLD or cur>total:
+        return None
+    return dict(total=total, conf=min(quality), xc=(boxes[0][0]+boxes[-1][2])/2, y0=boxes[0][1])
+
+
+def panel_grid(frame):
+    """Fit two columns of yellow digits to five equally spaced rows."""
+    h,w = frame.shape[:2]
+    if h < 360 or w < 640:
+        return None
+    unit = min(h/1440, w/1240)
+    margin = round(195*unit)
+    x0, y0 = w//2-margin, max(0,h-round(450*unit))
+    r,g,b = frame[y0:, x0:w//2+margin].astype(np.int16).transpose(2,0,1)
+    yellow = np.minimum(r,g)
+    mask = (yellow > 135) & (yellow-b>36) & (np.abs(r-g)<55)
+    if not mask.any():
+        return None
+    best = None
+    for ratio in np.arange(.60,1.411,.025):
+        scale = ratio*unit
+        bands = []
+        for dx in (-85,102):
+            x = round(margin+dx*scale)
+            radius = round(21*scale)
+            strip = mask[:,x-radius:x+radius]
+            for start,end in segments(strip.sum(axis=1),max(2,round(3*scale))):
+                if not 11*scale <= end-start <= 23*scale:
+                    continue
+                col = np.flatnonzero(strip[start:end].any(axis=0))
+                if not len(col):
+                    continue
+                delta = (col[0]+col[-1]+1)/2-radius
+                if abs(delta)>7*scale:
+                    continue
+                bands.append((dx, (start+end)/2+y0, x+delta+x0))
+        if len(bands)<5:
+            continue
+        # Allow a bottom inset. Reject layouts with an ambiguous first or last row.
+        first=min(v[1] for v in bands)
+        rows=[(dx,round((y-first)/(58*scale)),y,x) for dx,y,x in bands]
+        if set(p[1] for p in rows)!=set(range(5)):
+            continue
+        centers=[float(np.mean([y for _,k,y,_ in rows if k==i])) for i in range(5)]
+        pitch=(centers[4]-centers[0])/4
+        fitted=pitch/58
+        if abs(fitted/scale-1)>.065 or h-centers[-1]>120*fitted:
+            continue
+        residual=max(abs(y-centers[0]-k*pitch) for _,k,y,_ in rows)
+        if residual>4*fitted:
+            continue
+        xs=[]
+        for dx in (-85,102):
+            values=[x for d,_,_,x in rows if d==dx]
+            if len(values)<2:
+                break
+            xs.append(float(np.median(values)))
+        if len(xs)!=2 or abs((xs[1]-xs[0])/fitted-187)>8:
+            continue
+        score=len(rows)-residual/scale*.1-abs(fitted/scale-1)
+        if best is None or score>best[0]:
+            best=(score, fitted, centers, xs)
+    return best[1:] if best else None
+
+
+def parse_frame(a, grid=None, layout=None):
+    """只在底部搜索区域生成掩码；坐标换回原图后再匹配行位。"""
     H, W = a.shape[:2]
-    mask = white_mask(a)
+    layout = layout or panel_grid(a)
+    unit = layout[0] if layout else H/1440
+    top = max(0, round(layout[1][0]-28*unit)) if layout else int(H*SEARCH_TOP_FRAC)
+    if grid is not None and grid and grid.get("width") != W:
+        grid.clear()
+    mask = white_mask(a[top:])
     found = []
-    for g, ay0, ay1, ax0, ax1 in cells(mask, int(H * SEARCH_TOP_FRAC), H, 0, W, H):
+    for g, y0, y1, x0, x1 in cells(mask, 0, H - top, 0, W, round(1440*unit)):
         hit, _why = scan_cell(g, mask)
+        if not hit and layout and 4 <= len(g) <= 14:
+            # Work within this cell only. Multiple thresholds must not disagree.
+            patch = a[top+y0:top+y1, x0:x1]
+            choices = {}
+            intensity = patch.min(axis=2)
+            neutral = (patch.max(axis=2)-intensity)<55
+            for level in (120,140,155,170):
+                local = (intensity>level)&neutral
+                boxes = glyph_boxes(local,0,len(local),0,local.shape[1],min_w=1)
+                guess = soft_gold(boxes,local,patch)
+                if guess:
+                    guess['xc'] += x0
+                    guess['y0'] += y0
+                    choices.setdefault(guess['total'],[]).append(guess)
+            if len(choices)==1:
+                candidates = next(iter(choices.values()))
+                if len(candidates)>=2 or candidates[0]['conf']>.58:
+                    hit = max(candidates,key=lambda c:c['conf'])
         if hit:
             hit["side"] = "blue" if hit["xc"] < W / 2 else "red"
+            hit["y0"] += top
             found.append(hit)
-    out = []
-    for side in ("blue", "red"):
-        picked = sorted([r for r in found if r["side"] == side], key=lambda r: (r["y0"], r["xc"]))[:5]
-        for i, r in enumerate(picked):
-            out.append({"side": side, "rowIndex": i, "totalGold": r["total"], "confidence": round(float(r["conf"]), 3)})
-    return out
+    if layout:
+        # The gold column and CS share row baselines. Avoid stale geometry on HUD zoom.
+        grid = {} if grid is None else grid
+        grid.update(height=H, centers=[y-9*unit for y in layout[1]], at=time.monotonic())
+    output = assign_rows(found, H, grid)
+    if grid:
+        grid["width"] = W
+    return output
 
 
 def annotate(a, rows, path):
@@ -272,9 +439,80 @@ def annotate(a, rows, path):
     print("dumped", path)
 
 
-def post_econ(port, rows):
+def read_cs(frame, layout=None):
+    """Yellow CS columns on the native item and economy panels. Never compact missing rows."""
+    h, w = frame.shape[:2]
+    layout = layout or panel_grid(frame)
+    if not layout:
+        return []
+    scale, centers, xs = layout
+    top = max(0,round(centers[0]-24*scale))
+    found = []
+    for side, cx in zip(("blue","red"),xs):
+        center = round(cx)
+        radius = round(32 * scale)
+        patch = frame[top:, center-radius:center+radius].astype(np.int16)
+        r, g, b = patch.transpose(2, 0, 1)
+        yellow = np.minimum(r, g)
+        color = (yellow - b > 36) & (np.abs(r-g) < 55)
+        mask = color & (yellow > 145)
+        for y, end in segments(mask.sum(axis=1), max(2, round(3*scale))):
+            if not 12*scale <= end-y <= 22*scale:
+                continue
+            mid = top+(y+end)/2
+            row = min(range(5),key=lambda i: abs(centers[i]-mid))
+            if abs(centers[row]-mid)>6*scale:
+                continue
+            options = {}
+            # Binary masks first, then anti-aliased strokes for small text.
+            for soft, levels in ((False, (125, 150, 180)), (True, (120, 140, 155, 170))):
+                if options:
+                    break
+                for level in levels:
+                    m = color[y:end] & (yellow[y:end] > level)
+                    boxes = glyph_boxes(m, 0, len(m), 0, m.shape[1])
+                    if not 1 <= len(boxes) <= 4:
+                        continue
+                    if abs((boxes[0][0]+boxes[-1][2])/2-radius) > 5*scale:
+                        continue
+                    text, scores = '', []
+                    for x0,y0,x1,y1 in boxes:
+                        if not (4*scale <= x1-x0 <= 14*scale and 11*scale <= y1-y0 <= 22*scale):
+                            break
+                        glyph = m[y0:y1,x0:x1]
+                        if glyph.mean() > .94:
+                            break
+                        if soft:
+                            hit = soft_digit(yellow[y+y0:y+y1,x0:x1])
+                            if not hit:
+                                break
+                            label, score = hit
+                        else:
+                            label, score, other = classify(glyph)
+                            if not label or not label.isdigit() or score-other < .035:
+                                break
+                        if score < .54:
+                            break
+                        text += label
+                        scores.append(score)
+                    else:
+                        if len(text) == 1 or not text.startswith('0'):
+                            options.setdefault(text, []).append(min(scores))
+            if len(options)!=1:
+                continue
+            text, scores = next(iter(options.items()))
+            if len(scores)<2 and max(scores)<.77:
+                continue
+            found.append(dict(side=side,rowIndex=row,cs=int(text),confidence=round(max(scores),3)))
+    # Require a recognizable panel, even when a cell is occluded.
+    if len({p["rowIndex"] for p in found}) < 3 or len({p["side"] for p in found}) < 2:
+        return []
+    return found
+
+
+def post_econ(port, rows, cs_rows):
     import urllib.request
-    body = json.dumps({"source": "econ-ocr", "rows": rows}).encode()
+    body = json.dumps({"source": "econ-ocr", "rows": rows, "csRows": cs_rows}).encode()
     req = urllib.request.Request("http://127.0.0.1:%d/api/econ-ocr" % port, data=body,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3) as resp:
@@ -300,8 +538,9 @@ def main():
 
     if args.image:
         a = np.asarray(Image.open(args.image).convert("RGB"))
+        cs_rows = read_cs(a)
         rows = parse_frame(a)
-        print(json.dumps({"rows": rows}, ensure_ascii=False, indent=1))
+        print(json.dumps({"rows": rows, "csRows": cs_rows}, ensure_ascii=False, indent=1))
         if args.dump:
             annotate(a, rows, args.dump)
         return
@@ -323,10 +562,11 @@ def main():
         if frame.mean() < 3:
             print("frame all black — 游戏画面没有输出（未开游戏/窗口最小化）")
             return
+        cs_rows = read_cs(frame)
         rows = parse_frame(frame)
-        print(json.dumps({"rows": rows}, ensure_ascii=False))
+        print(json.dumps({"rows": rows, "csRows": cs_rows}, ensure_ascii=False))
         try:
-            print("post:", post_econ(args.port_api, rows))
+            print("post:", post_econ(args.port_api, rows, cs_rows))
         except Exception as e:
             print("post failed:", e)
         if args.dump:
@@ -334,6 +574,7 @@ def main():
         return
 
     tick = 1.0 / max(0.2, args.hz)
+    grid = {}
     while True:
         t0 = time.time()
         try:
@@ -346,10 +587,12 @@ def main():
             print("all black — 暂停推送")
             time.sleep(1)
             continue
-        rows = parse_frame(frame)
-        if rows:
+        layout = panel_grid(frame)
+        cs_rows = read_cs(frame, layout) if layout else []
+        rows = parse_frame(frame, grid, layout)
+        if rows or cs_rows:
             try:
-                post_econ(args.port_api, rows)
+                post_econ(args.port_api, rows, cs_rows)
             except Exception as e:
                 print("post failed:", e)
         dt = time.time() - t0

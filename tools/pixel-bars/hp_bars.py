@@ -246,10 +246,10 @@ def _bands(mask_1d, gap):
 
 # ---------------------------------------------------------------- 几何检测
 
-def detect_side(frame, m, side):
+def detect_side(frame, side, opposite=None, scale=None):
     """在一侧 x-strip 里找 5 行血条。返回 rows=[{hp:(x0,x1,y0,y1), res:...}]。"""
     H, W = frame.shape[:2]
-    s = W / 1920.0
+    s = scale or H / 1080.0
     strip_w = int(160 * s)
     x0 = 0 if side == "blue" else W - strip_w
     strip = frame[:, x0:x0 + strip_w]
@@ -260,12 +260,16 @@ def detect_side(frame, m, side):
     # 行带、列段都会被卡片艺术图合并——只有「从容器左缘起的连续实心段」能唯一标识条带行：
     # 头像行游程超宽、名字行有字形空洞、戒指弧在窗口右段留洞，全部过不了这道筛选。
     cand_mask = ms["green"] | ms["hpfill"] | ms["trail"] | ms["shield"]
-    pl = (BASE["blue_x0"] if side == "blue" else BASE["red_x0"]) * s - x0
+    pl = BASE["blue_x0"] * s if side == "blue" else strip_w - (1920-BASE["red_x0"]) * s
     bw = BASE["bar_w"] * s
     lo = int(max(0, pl - 6 * s))
     hi = int(min(strip_w, pl + bw + 6 * s))
     rows_raw = []
-    for y in range(H):
+    # Only inspect the five card bands; allow room for row drift and bar height.
+    row0 = BASE["row0_y"] * s
+    lines = (y for k in range(5) for y in range(max(0, int(row0+k*pitch-14*s)),
+                                                min(H, int(row0+k*pitch+26*s))))
+    for y in lines:
         idx = np.flatnonzero(cand_mask[y, lo:hi])
         if idx.size == 0:
             continue
@@ -310,7 +314,8 @@ def detect_side(frame, m, side):
         cur = cand_bands.get(k)
         if cur is None or abs(c["gx0"] - pl) < abs(cur["gx0"] - pl):
             cand_bands[k] = c
-    if len(cand_bands) < 3:
+    # With several dead players require two well-separated anchors and an independently located opposite side.
+    if len(cand_bands) < 2:
         if os.environ.get("HPB_DEBUG"):
             print("[%s] grid slots<3: %s" % (side, sorted(cand_bands)))
         return []
@@ -337,6 +342,13 @@ def detect_side(frame, m, side):
             if seg.size >= 20 * s:
                 widths.append(int(seg[-1] - seg[0] + 1))
                 break
+    if len(keep) < 3:
+        if (len(keep) != 2 or max(keep)-min(keep) < 2 or not opposite or
+                any(abs(c["gx0"]-pl)>3*s or abs(c["y0"]-opposite[k]["hp"][2])>3*s
+                    for k,c in keep.items())):
+            return []
+        other = opposite[0]["hp"]
+        widths = [other[1]-other[0]+1]
     if widths:
         width = int(np.median(widths))
         width = int(min(max(width, bw * 0.8), bw * 1.4))
@@ -371,22 +383,70 @@ def find_resource(strip, ms, hp, x_off, s):
     rb = _bands(zone.any(axis=1), 1)
     if not rb:
         return None
-    yy0, yy1 = rb[0]
-    if yy1 - yy0 + 1 < 2 * s - 1:
+    # Ignore isolated outline pixels above a thin resource band.
+    rb = [(a,b) for a,b in rb if b-a+1 >= max(2, 2*s-1)]
+    if not rb:
         return None
+    yy0, yy1 = rb[0]
     return (x_off + hx0, x_off + hx1, y_a + yy0, y_a + yy1)
 
 
+def sidebar_scale(frame):
+    """Score repeated left-anchored HP runs on both edges, using height only as a prior."""
+    h,w = frame.shape[:2]
+    ref = min(h/1080, w/960)
+    edge = min(w//2,round(120*ref))
+    if edge < 10 or w < h:
+        return ref
+    # Downsample vertically to bound 4K detection cost.
+    step=max(1,int(ref))
+    strips=np.concatenate((frame[::step,:edge],frame[::step,-edge:]),axis=1)
+    r,g,b=strips.astype(np.int16).transpose(2,0,1)
+    fill=((g-r>40)&(g-b>40)&(g>60)) | ((r-b>50)&(r>105)&(b<=g+30))
+    # Summed rows allow testing many zoom factors without rescanning the image.
+    sums=np.pad(fill.cumsum(axis=1,dtype=np.int32),((0,0),(1,0)))
+    ratios=np.arange(60,141)/100
+    scales=ref*ratios
+    scores=np.zeros(len(scales))
+    for x in (31,-73):
+        start=np.rint(x*scales).astype(int)+(0 if x>0 else 2*edge)
+        width=np.maximum(3,np.rint(13*scales).astype(int))
+        for i in range(5):
+            ys=np.rint(((206+103.3*i)*scales[:,None]+np.arange(-4,11)*ref)/step).astype(int)
+            ys=np.clip(ys,0,len(sums)-1)
+            counts=sums[ys,(start+width)[:,None]]-sums[ys,start[:,None]]
+            left=sums[ys,start[:,None]]-sums[ys,np.maximum(0,start-3)[:,None]]
+            strong=(counts>=width[:,None]*.7)&(left<=1)
+            scores+=np.minimum(1,strong.sum(axis=1)/max(2,5*ref))
+    best=int(np.argmax(scores-np.abs(ratios-1)*.5))
+    return float(scales[best]) if scores[best]>=2.5 else ref
+
+
 def detect_geometry(frame):
-    m = masks(frame)
+    scale = sidebar_scale(frame)
     rows_out = []
-    for side in ("blue", "red"):
-        for i, r_ in enumerate(detect_side(frame, m, side)):
+    sides = {side:detect_side(frame, side, scale=scale) for side in ("blue", "red")}
+    for side, other in (("blue","red"), ("red","blue")):
+        detected = sides[side]
+        if not detected and sides[other]:
+            detected = detect_side(frame, side, sides[other], scale)
+        for i, r_ in enumerate(detected):
             rows_out.append({"side": side, "rowIndex": i, "hp": list(r_["hp"]), "res": list(r_["res"]) if r_["res"] else None})
     return rows_out
 
 
 # ---------------------------------------------------------------- 单条读数
+
+def bridge_gap(cols, blocked=None):
+    """Only bridge one interior pixel with two solid columns on each side."""
+    if len(cols) < 5:
+        return cols
+    gaps = cols[:-4] & cols[1:-3] & cols[3:-1] & cols[4:]
+    if blocked is not None:
+        gaps &= ~blocked[2:-2]
+    cols[2:-2] |= gaps
+    return cols
+
 
 def read_hp(frame, rect):
     """读一条血条（双侧均左锚定）。返回 (fillPercent|None, shieldCols|None, status)。"""
@@ -401,6 +461,10 @@ def read_hp(frame, rect):
     col_fill = fill.mean(axis=0) > 0.5
     col_shield = (ms["shield"] & ~fill).mean(axis=0) > 0.5
     col_trail = ms["trail"].mean(axis=0) > 0.4
+    bridge_gap(col_fill, col_shield | col_trail)
+    # A resampled left border can darken just the first column.
+    if width >= 5 and col_fill[1:4].all() and not (col_shield[0] or col_trail[0]):
+        col_fill[0] = True
     col_anybar = col_fill | col_shield | col_trail
     if not col_anybar.any():
         return None, None, "absent"
@@ -427,8 +491,14 @@ def read_resource(frame, rect):
     strip = frame[y0:y1 + 1, x0:x1 + 1]
     ms = masks(strip)
     width = strip.shape[1]
-    good = ms["resfill"]
-    cols = good.mean(axis=0) > 0.5
+    # Sample the interior; the top and bottom borders bleed into short scaled bars.
+    trim = max(0, (len(strip)-2)//2)
+    if trim:
+        strip = strip[trim:-trim]
+    good = ms["resfill"][trim:trim+len(strip)]
+    cols = bridge_gap(good.mean(axis=0) > 0.5)
+    if width >= 5 and cols[1:4].all():
+        cols[0] = True
     n = 0
     for v in cols:
         if v:
@@ -437,7 +507,7 @@ def read_resource(frame, rect):
             break
     if n == 0:
         return None, None, "absent"
-    sel = strip[good]
+    sel = strip[:, :n][good[:, :n]]
     color = [int(np.median(sel[:, k])) for k in range(3)] if len(sel) else None
     return round(n / max(width, 1) * 100.0, 1), color, "ok"
 
@@ -475,7 +545,8 @@ class Ema:
             self.state[key] = (value, now)
             return value
         dt = max(0.0, now - t0)
-        alpha = 1.0 - pow(2.718281828, -dt / self.tau)
+        # Preserve small-motion smoothing, but do not trail bursts or respawns.
+        alpha = 1.0 if abs(value - prev) >= 15 or value in (0, 100) else 1.0 - pow(2.718281828, -dt / self.tau)
         out = prev + (value - prev) * alpha
         self.state[key] = (out, now)
         return out
@@ -489,19 +560,21 @@ def post_bars(port, bars):
         return json.loads(resp.read().decode())
 
 
-def save_calib(rows):
+def save_calib(rows, shape):
     try:
         os.makedirs(CALIB_DIR, exist_ok=True)
         with open(CALIB_PATH, "w", encoding="utf-8") as f:
-            json.dump({"updatedAt": time.time(), "rows": rows}, f, ensure_ascii=False, indent=1)
+            json.dump({"updatedAt": time.time(), "shape": list(shape[:2]), "rows": rows}, f, ensure_ascii=False, indent=1)
     except Exception:
         pass  # 只读目录写不进就算了，几何检测每帧都会重算
 
 
-def load_calib():
+def load_calib(shape):
     try:
         with open(CALIB_PATH, "r", encoding="utf-8") as f:
-            return json.load(f).get("rows")
+            saved = json.load(f)
+            if saved.get("shape") == list(shape[:2]) and 0 <= time.time()-saved["updatedAt"] <= 6:
+                return saved.get("rows")
     except Exception:
         return None
 
@@ -606,7 +679,7 @@ def main():
     src = find_game_source(obs, args.source)
     print("source:", src)
 
-    rows = load_calib()
+    rows = None
 
     def annotate(frame, rows_):
         im = Image.fromarray(frame)
@@ -630,7 +703,7 @@ def main():
             print("frame all black — 游戏画面没有输出（未开游戏/窗口最小化）")
             return
         rows = detect_geometry(frame)
-        save_calib(rows)
+        save_calib(rows, frame.shape)
         bars = read_all(frame, rows)
         print(json.dumps(bars, ensure_ascii=False))
         try:
@@ -642,6 +715,8 @@ def main():
         return
 
     ema = Ema()
+    last_shape = None
+    last_geometry = 0.0
     tick = 1.0 / max(0.5, args.hz)
     while True:
         t0 = time.time()
@@ -656,13 +731,22 @@ def main():
             time.sleep(1)
             continue
         try:
+            if frame.shape != last_shape:
+                rows = load_calib(frame.shape) if last_shape is None else None
+                last_geometry = time.monotonic() if rows else 0.0
+                ema = Ema()
+                last_shape = frame.shape
             rows_now = detect_geometry(frame)
             if rows_now:
+                last_geometry = time.monotonic()
+            if rows_now and rows_now != rows:
                 rows = rows_now
-                save_calib(rows)
+                save_calib(rows, frame.shape)
         except Exception:
             pass
-        if not rows:
+        if not rows or time.monotonic()-last_geometry > 1.0:
+            rows = None
+            ema = Ema()
             print("no bars found yet")
             time.sleep(0.5)
             continue

@@ -98,3 +98,6 @@
 | 视觉排版与动画规格 | `docs/VISUAL-SPEC.md` |
 | 审查结论与缺陷清单 | `REVIEW.md`；验证结果 `VERIFICATION.md` / `VISUAL-QA.md` |
 | 历史开发日志（旧） | `DEVELOPMENT_LOG.md`（保留不改，新记录写 `CHANGELOG.md`） |
+
+### 经济面板与补刀 OCR
+本机 POST /api/econ-ocr 保留 rows 金币数组，并接受可选 csRows 数组（side、rowIndex、cs、confidence）。仅补刀时传空 rows。补刀独立保持 2500 ms，不激活金币能力。玩家 ocrCs 只在置信度至少 0.54 且与 LCDA 的整十档一致时可用。保留 cs 和 csExact 原有口径。面板遮挡时允许缺行，禁止压缩行号。

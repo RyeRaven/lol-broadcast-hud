@@ -681,6 +681,43 @@ test('e2e：赛中 OCR 经济记录组装赛后经济差曲线（观战位 LCU �
   assert.equal(postState.goldTimeline[0].t, 13);
   assert.equal(postState.goldTimeline[0].blue, sum(goldsB.slice(0, 5)));
   assert.equal(postState.goldTimeline[0].red, sum(goldsB.slice(5)));
+
+  // A matching replay may retain the recorded series. A different game must not.
+  await stopRun(live);
+  live = null;
+  const stats = goldsB.map((gold,i) => ({
+    TEAM: i < 5 ? '100' : '200', WIN: i < 5 ? 'Win' : 'Fail',
+    NAME: 'test' + i, SKIN: 'Jayce', GOLD_EARNED: gold, HORDE_KILLS: i === 0 ? 2 : 0
+  }));
+  const meta = Buffer.from(JSON.stringify({gameLength: 1520000, statsJson: JSON.stringify(stats)}));
+  const head = Buffer.alloc(20);
+  head.write('RIOT');
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32LE(meta.length);
+  const body = Buffer.concat([head,meta,tail]);
+  const upload = id => httpRequest(appPort,'/api/replay-result?gameId='+id,{method:'POST',body});
+  assert.equal((await upload(postState.postGame.gameId)).status,200);
+  assert.deepEqual((await getJson(appPort,'/api/state')).body.goldTimeline,postState.goldTimeline);
+  assert.equal((await upload('123456789')).status,200);
+  const imported = (await getJson(appPort,'/api/state')).body;
+  assert.equal(imported.goldTimeline,null);
+  assert.equal(imported.blue.grubs,2);
+  assert.deepEqual(imported.gameBans,{blue:[],red:[]});
+  const pick = imported.players[0];
+  const selected = await httpRequest(appPort,'/api/mvp',{method:'POST',body:JSON.stringify({name:pick.name,team:pick.team})});
+  assert.equal(selected.status,200);
+  assert.ok((await getJson(appPort,'/api/state')).body.mvp);
+  fake.setPhase('ChampSelect');
+  const next = await waitFor('下一局清空结算状态',async()=>{
+    const s = (await getJson(appPort,'/api/state')).body;
+    return s.phase === 'draft' ? s : null;
+  });
+  assert.equal(next.gameTime,0);
+  assert.equal(next.mvp,null);
+  assert.equal(next.replayResult,null);
+  assert.equal(next.goldTimeline,null);
+  assert.equal(next.blue.grubs,0);
+  assert.equal((await getJson(appPort,'/api/replay-result/status')).body.active,false);
 });
 
 test('e2e：fake LCU 脚本模式按顺序切换相位并校验鉴权', { timeout: 30000 }, async t => {

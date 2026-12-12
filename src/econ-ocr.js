@@ -29,22 +29,28 @@ function isLoopback(address) {
 }
 
 // 单行解析结果的校验：任何字段非法都返回 { ok:false, reason }，由调用方整包拒绝。
+function readNumber(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && value.trim()) return Number(value);
+  return NaN;
+}
+
 function normalizeRow(raw, position) {
   const where = 'rows[' + position + ']';
   if (!raw || typeof raw !== 'object') return { ok: false, reason: where + ' 不是对象' };
   const side = String(raw.side || '');
   if (!SIDES.includes(side)) return { ok: false, reason: where + '.side 必须是 blue/red' };
-  const rowIndex = Number(raw.rowIndex);
+  const rowIndex = readNumber(raw.rowIndex);
   if (!Number.isInteger(rowIndex) || rowIndex < ROW_MIN || rowIndex > ROW_MAX) {
     return { ok: false, reason: where + '.rowIndex 必须是 0..4 的整数' };
   }
-  const totalGold = Number(raw.totalGold);
+  const totalGold = readNumber(raw.totalGold);
   if (!Number.isInteger(totalGold) || totalGold < 0 || totalGold > 999999) {
     return { ok: false, reason: where + '.totalGold 必须是 0..999999 的整数' };
   }
   let confidence = null;
   if (raw.confidence !== undefined && raw.confidence !== null) {
-    const value = Number(raw.confidence);
+    const value = readNumber(raw.confidence);
     if (!Number.isFinite(value) || value < 0 || value > 1) {
       return { ok: false, reason: where + '.confidence 必须是 0..1 的有限数' };
     }
@@ -75,7 +81,23 @@ function normalizeEconOcrPayload(body) {
     if (seen.has(key)) return { ok: false, reason: '重复的 row：' + key };
     seen.add(key);
   }
-  return { ok: true, rows };
+  const csRows = [];
+  if (source.csRows !== undefined) {
+    if (!Array.isArray(source.csRows)) return { ok:false, reason:'csRows 必须是数组' };
+    const slots = new Set();
+    for (const item of source.csRows) {
+      const {side,rowIndex,cs,confidence} = item || {};
+      const key = side + ':' + rowIndex;
+      if (!SIDES.includes(side) || !Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex > 4 ||
+          !Number.isInteger(cs) || cs < 0 || cs > 9999 || slots.has(key) ||
+          !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+        return {ok:false, reason:'csRows 补刀行无效或重复'};
+      }
+      slots.add(key);
+      csRows.push({side,rowIndex,cs,confidence});
+    }
+  }
+  return { ok: true, rows, csRows };
 }
 
 // 解析结果缓存：按 (side,rowIndex) 存最后一条，超过 ttl 即失效。
@@ -86,16 +108,32 @@ function createEconOcrStore(options = {}) {
   let lastCommitAt = null;
   let commits = 0;
 
-  function commit(rows) {
+  const csEntries = new Map();
+  const pending = new Map();
+  function commit(rows, csRows = []) {
     const at = now();
     // 合并而不是整包替换：这一轮没报的行沿用上一次读数（丢一帧保持，数值不闪烁），
     // 每行按自己最后一次被解析到的时间独立过 TTL——超时仍无新读数才真正失效。
     const next = new Map(entries);
     for (const row of Array.isArray(rows) ? rows : []) {
-      next.set(row.side + ':' + row.rowIndex, { ...row, at });
+      const key = row.side + ':' + row.rowIndex;
+      const old = entries.get(key);
+      // A decrease or a large jump can also be a replay seek. Require corroboration.
+      if (old && at-old.at <= ttlMs && (row.totalGold < old.totalGold || row.totalGold-old.totalGold > 1500)) {
+        const candidate = pending.get(key);
+        if (!candidate || at-candidate.at > 2500 || Math.abs(row.totalGold-candidate.totalGold) > 300) {
+          pending.set(key,{totalGold:row.totalGold,at});
+          continue;
+        }
+      }
+      pending.delete(key);
+      next.set(key, { ...row, at });
+    }
+    for (const row of csRows) {
+      csEntries.set(row.side + ':' + row.rowIndex, {...row,at});
     }
     entries = next;
-    lastCommitAt = at;
+    if (rows?.length) lastCommitAt = at;
     commits += 1;
     return snapshot();
   }
@@ -119,12 +157,15 @@ function createEconOcrStore(options = {}) {
       updatedAt: lastCommitAt,
       stale: entries.size > 0 && !active,
       rows: fresh,
+      csRows: [...csEntries.values()].filter(x => current-x.at <= 2500).map(({at,...row})=>row),
       ttlMs,
       commits
     };
   }
 
   function clear() {
+    csEntries.clear();
+    pending.clear();
     entries = new Map();
     lastCommitAt = null;
   }
@@ -136,7 +177,7 @@ function createEconOcrStore(options = {}) {
 // 与 applyBarsToPlayers 同构——观战面板的排列顺序按参与者序，不按屏幕坐标猜。
 // 与像素读条不同，econ 行允许稀疏（某一行的字形没匹配上就不报）：只有命中行写入，
 // 其它玩家不动（保留协议流/LCDA 原值），但上一轮 econ 写过的标记必须清掉，不能留旧值。
-function applyEconOcrToPlayers(players, rows) {
+function applyEconOcrToPlayers(players, rows, csRows = []) {
   if (!Array.isArray(players) || !players.length) return players;
   const index = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
@@ -146,14 +187,20 @@ function applyEconOcrToPlayers(players, rows) {
     if (!Number.isInteger(row.totalGold) || row.totalGold < 0) continue;
     index.set(row.side + ':' + rowIndex, row);
   }
+  const csIndex = new Map(csRows.map(r => [r.side + ':' + r.rowIndex, r]));
   const cursor = { blue: 0, red: 0 };
   for (const player of players) {
     if (!player || typeof player !== 'object') continue;
+    player.ocrCs = null;
     const hadEcon = player.econGold !== null && player.econGold !== undefined;
     const side = player.team === 'blue' ? 'blue' : player.team === 'red' ? 'red' : null;
     if (!side) continue;
     const row = cursor[side];
     cursor[side] += 1;
+    const cell = csIndex.get(side + ':' + row);
+    // Keep LCDA intact. Reject OCR outside the same ten-CS bucket.
+    if (cell && cell.confidence >= 0.54 && Number.isInteger(player.cs) &&
+        Math.floor(cell.cs / 10) * 10 === player.cs) player.ocrCs = cell.cs;
     const hit = row <= ROW_MAX ? (index.get(side + ':' + row) || null) : null;
     if (!hit) {
       // 上一轮 econ 写过而这一轮没命中：金币与标记必须一起清，不许留上一帧的值冒充当前。
@@ -219,6 +266,7 @@ function handleEconOcrApi(req, res, url, context = {}) {
       updatedAt: snapshot.updatedAt,
       stale: snapshot.stale === true,
       ttlMs: snapshot.ttlMs,
+      csRows: snapshot.csRows || [],
       lastRows: snapshot.rows
     });
     return true;
@@ -236,13 +284,13 @@ function handleEconOcrApi(req, res, url, context = {}) {
     .then(body => {
       const parsed = normalizeEconOcrPayload(body);
       if (!parsed.ok) { writeJson(res, 400, { ok: false, error: 'invalid_econ_ocr', detail: parsed.reason }); return; }
-      const snapshot = store ? store.commit(parsed.rows) : null;
+      const snapshot = store ? store.commit(parsed.rows, parsed.csRows) : null;
       if (onUpdate && snapshot) onUpdate(snapshot);
       writeJson(res, 200, {
         ok: true,
         active: snapshot ? snapshot.active === true : false,
         updatedAt: snapshot ? snapshot.updatedAt : null,
-        rows: parsed.rows.length
+        rows: parsed.rows.length, csRows: parsed.csRows.length
       });
     })
     .catch(error => {
